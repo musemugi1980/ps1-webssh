@@ -26,6 +26,12 @@
   obtains the access URL can attempt SSH logins through this machine.
   Off by default.
 
+.PARAMETER Token
+  Fixed access token to use instead of a random one, so the page URL can
+  be bookmarked and stays valid across restarts. At least 8 characters of
+  [A-Za-z0-9-_]. Anyone who knows this URL can connect while the server
+  is running - use a long, unguessable value.
+
 .PARAMETER SshExe
   Path to the SSH client. Default: ssh.exe resolved from PATH
   (Windows ships OpenSSH Client as C:\Windows\System32\OpenSSH\ssh.exe).
@@ -38,7 +44,8 @@
 param(
     [int]$Port = 8080,
     [switch]$AllowLan,
-    [string]$SshExe
+    [string]$SshExe,
+    [string]$Token
 )
 
 $ErrorActionPreference = 'Stop'
@@ -2012,7 +2019,15 @@ $script:Assets = @{
 # ---------------------------------------------------------------------------
 # HTTP server
 # ---------------------------------------------------------------------------
-$script:Token = [Guid]::NewGuid().ToString('N')
+if ($Token) {
+    if ($Token -notmatch '^[A-Za-z0-9\-_]{8,}$') {
+        throw '-Token must be at least 8 characters of [A-Za-z0-9-_].'
+    }
+    $script:Token = $Token
+    Write-Warning 'Fixed -Token in use: anyone who knows the URL can connect while the server is running.'
+} else {
+    $script:Token = [Guid]::NewGuid().ToString('N')
+}
 $script:Sessions = [hashtable]::Synchronized(@{})
 Load-History
 

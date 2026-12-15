@@ -51,6 +51,7 @@ Open       : http://localhost:8080/?token=xxxxxxxx...
 |---|---|---|
 | `-Port` | 8080 | 待ち受けポート |
 | `-SshExe` | PATH の ssh.exe | SSH クライアントのパス |
+| `-Token` | 毎回ランダム | 固定トークン。URL をお気に入りに入れて使い回す場合に指定（8文字以上、推測されにくい値で） |
 | `-AllowLan` | off | LAN に公開（要管理者権限。後述の注意参照） |
 
 ## セキュリティ注意
