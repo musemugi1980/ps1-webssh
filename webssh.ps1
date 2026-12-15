@@ -511,8 +511,8 @@ $script:PageTemplate = @'
 <div id="formView">
   <h1>ps1-webssh</h1>
   <div class="field">
-    <label>接続先 (ユーザー名@ホスト)</label>
-    <input id="target" type="text" placeholder="user@192.168.0.10" autocomplete="off">
+    <label>接続先 (ホスト名だけ、または ユーザー名@ホスト)</label>
+    <input id="target" type="text" placeholder="192.168.0.10" autocomplete="off">
   </div>
   <div class="field">
     <label>ポート</label>
@@ -594,9 +594,10 @@ function openWs(url) {
 
 document.getElementById('connect').onclick = function () {
   var target = document.getElementById('target').value.trim();
+  var user = '', host = target;
   var at = target.lastIndexOf('@');
-  if (at <= 0 || at === target.length - 1) { setStatus('user@host の形で入れてください'); return; }
-  var user = target.substring(0, at), host = target.substring(at + 1);
+  if (at >= 0) { user = target.substring(0, at); host = target.substring(at + 1); }
+  if (!host) { setStatus('ホスト名を入れてください'); return; }
   var port = document.getElementById('port').value.trim() || '22';
   var tt = document.getElementById('termtype').value;
   setStatus('');
@@ -688,7 +689,7 @@ loadSessions();
 function Test-TargetParams {
     param([string]$HostName, [string]$UserName, [string]$PortText, [ref]$PortOut)
     if ($HostName -notmatch '^[A-Za-z0-9][A-Za-z0-9.\-]*$') { return 'invalid host' }
-    if ($UserName -notmatch '^[A-Za-z0-9][A-Za-z0-9._\-]*$') { return 'invalid user' }
+    if (-not [string]::IsNullOrEmpty($UserName) -and $UserName -notmatch '^[A-Za-z0-9][A-Za-z0-9._\-]*$') { return 'invalid user' }
     $p = 0
     if (-not [int]::TryParse($PortText, [ref]$p) -or $p -lt 1 -or $p -gt 65535) { return 'invalid port' }
     $PortOut.Value = $p
@@ -739,7 +740,8 @@ function Invoke-SshSession {
     if ($q['cols'] -match '^\d+$') { $cols = [Math]::Max(20, [Math]::Min(500, [int]$q['cols'])) }
     if ($q['rows'] -match '^\d+$') { $rows = [Math]::Max(5,  [Math]::Min(200, [int]$q['rows'])) }
 
-    $target = "$($q['user'])@$($q['host'])"
+    if ([string]::IsNullOrEmpty($q['user'])) { $target = $q['host'] }
+    else { $target = "$($q['user'])@$($q['host'])" }
     $s = New-Object SshSession($target, $term)
     try {
         $s.Start($SshExe, $portNum, [int16]$cols, [int16]$rows, $script:ConPtyAvailable)
