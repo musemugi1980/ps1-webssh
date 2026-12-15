@@ -871,6 +871,7 @@ $script:PageTemplate = @'
     <label>シリアルポート</label>
     <input id="com" type="text" placeholder="COM3" list="comList" autocomplete="off">
     <datalist id="comList"></datalist>
+    <div id="comDesc" style="font-size:12px; color:#999; min-height:15px;"></div>
   </div>
   <div class="field">
     <label>ボーレート</label>
@@ -1028,17 +1029,28 @@ var typeRadios = document.querySelectorAll('input[name="ctype"]');
 for (var ti = 0; ti < typeRadios.length; ti++) {
   typeRadios[ti].addEventListener('change', function () { setType(this.value); });
 }
+var serialPorts = [];
+function updateComDesc() {
+  var v = document.getElementById('com').value.trim().toUpperCase();
+  var found = null;
+  serialPorts.forEach(function (p) { if (p.name.toUpperCase() === v) found = p; });
+  document.getElementById('comDesc').textContent = found ? (found.desc || '') : '';
+}
+document.getElementById('com').addEventListener('input', updateComDesc);
 function loadSerialPorts() {
   fetch('/api/serialports?token=' + encodeURIComponent(TOKEN))
     .then(function (r) { return r.json(); })
-    .then(function (names) {
+    .then(function (list) {
+      serialPorts = list || [];
       var dl = document.getElementById('comList');
       dl.innerHTML = '';
-      names.forEach(function (n) {
+      serialPorts.forEach(function (p) {
         var o = document.createElement('option');
-        o.value = n;
+        o.value = p.name;
+        if (p.desc) o.label = p.desc;
         dl.appendChild(o);
       });
+      updateComDesc();
     })
     .catch(function () { });
 }
@@ -1389,6 +1401,46 @@ function Add-SerialHistoryEntry {
     })
     while ($script:History.Count -gt 20) { $script:History.RemoveAt($script:History.Count - 1) }
     Save-History
+}
+
+
+# ---------------------------------------------------------------------------
+# Serial port list with friendly device names. GetPortNames only gives
+# "COM3"; the name ("USB Serial Port" etc.) comes from PnP data, where the
+# port appears as "... (COM3)". Cached briefly - the CIM query is not free.
+# ---------------------------------------------------------------------------
+$script:SerialListCache = $null
+$script:SerialListCacheAt = [DateTime]::MinValue
+
+function Get-SerialPortList {
+    if ($script:SerialListCache -and (([DateTime]::UtcNow - $script:SerialListCacheAt).TotalSeconds -lt 30)) {
+        return $script:SerialListCache
+    }
+    $desc = @{}
+    if ($onWindows) {
+        try {
+            Get-CimInstance Win32_PnPEntity -ErrorAction Stop |
+                Where-Object { $_.Name -match '\((COM\d+)\)' } |
+                ForEach-Object {
+                    $desc[$Matches[1]] = ($_.Name -replace '\s*\(COM\d+\)\s*$', '')
+                }
+        } catch { }
+        try {
+            Get-CimInstance Win32_SerialPort -ErrorAction Stop |
+                ForEach-Object {
+                    if ($_.DeviceID -and -not $desc.ContainsKey($_.DeviceID)) {
+                        $desc[$_.DeviceID] = [string]$_.Description
+                    }
+                }
+        } catch { }
+    }
+    $list = @()
+    foreach ($name in @([System.IO.Ports.SerialPort]::GetPortNames() | Sort-Object)) {
+        $list += [ordered]@{ name = $name; desc = [string]$desc[$name] }
+    }
+    $script:SerialListCache = $list
+    $script:SerialListCacheAt = [DateTime]::UtcNow
+    return $list
 }
 
 # ---------------------------------------------------------------------------
@@ -2576,11 +2628,11 @@ try {
                 Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes($json)) 'application/json; charset=utf-8'
             }
             elseif ($path -eq '/api/serialports') {
-                $names = @()
+                $list = @()
                 if ($script:SerialAvailable) {
-                    $names = @([System.IO.Ports.SerialPort]::GetPortNames() | Sort-Object)
+                    $list = @(Get-SerialPortList)
                 }
-                $json = ConvertTo-Json -InputObject @($names) -Compress
+                $json = ConvertTo-Json -InputObject @($list) -Compress
                 Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes($json)) 'application/json; charset=utf-8'
             }
             elseif ($path -eq '/api/history') {
