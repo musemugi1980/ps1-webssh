@@ -856,6 +856,18 @@ $script:PageTemplate = @'
     <label style="display:inline-block; margin-right:14px;"><input type="radio" name="ctype" value="ssh" checked> SSH</label>
     <label style="display:inline-block;"><input type="radio" name="ctype" value="serial"> シリアル</label>
   </div>
+  <div class="field">
+    <label>お気に入り</label>
+    <div class="histWrap" style="margin:0 0 8px;">
+      <div id="favSelect" class="histSelect">お気に入りから選ぶ ▾</div>
+      <div id="favPanel" class="histPanel"></div>
+    </div>
+    <div style="display:flex; gap:8px;">
+      <input id="favName" type="text" placeholder="名前 (空なら接続先が名前になります)" style="flex:1;">
+      <button id="favAdd" type="button">今の設定を登録</button>
+    </div>
+    <div id="favStatus" style="font-size:12px; color:#999; min-height:15px;"></div>
+  </div>
   <div id="sshFields">
   <div class="field">
     <label>接続先 (ホスト名だけ、または ユーザー名@ホスト)</label>
@@ -1214,6 +1226,126 @@ document.addEventListener('click', function (e) {
   if (histPanelOpen && !document.getElementById('histPanel').contains(e.target)) toggleHistPanel(false);
 });
 
+
+function applyEntry(h) {
+  var kind = h.kind || 'ssh';
+  var radio = document.querySelector('input[name="ctype"][value="' + kind + '"]');
+  if (radio) { radio.checked = true; setType(kind); }
+  if (kind === 'serial') {
+    document.getElementById('com').value = h.target;
+    document.getElementById('baud').value = h.baud || 115200;
+    document.getElementById('databits').value = String(h.dataBits || 8);
+    document.getElementById('parity').value = h.parity || 'none';
+    document.getElementById('stopbits').value = h.stopBits || '1';
+    document.getElementById('flow').value = h.flow || 'none';
+    updateComDesc();
+  } else {
+    document.getElementById('target').value = h.target;
+    document.getElementById('port').value = h.port;
+  }
+  var sel = document.getElementById('termtype');
+  for (var i = 0; i < sel.options.length; i++) {
+    if (sel.options[i].value === h.term) { sel.selectedIndex = i; break; }
+  }
+}
+
+var favPanelOpen = false;
+function toggleFavPanel(force) {
+  favPanelOpen = (typeof force === 'boolean') ? force : !favPanelOpen;
+  document.getElementById('favPanel').style.display = favPanelOpen ? 'block' : 'none';
+}
+document.getElementById('favSelect').onclick = function (e) {
+  e.stopPropagation();
+  toggleFavPanel();
+};
+document.addEventListener('click', function (e) {
+  if (favPanelOpen && !document.getElementById('favPanel').contains(e.target)
+      && e.target !== document.getElementById('favSelect')) toggleFavPanel(false);
+});
+
+function loadFavorites() {
+  fetch('/api/favorites?token=' + encodeURIComponent(TOKEN))
+    .then(function (r) { return r.json(); })
+    .then(function (list) {
+      var panel = document.getElementById('favPanel');
+      panel.innerHTML = '';
+      if (!list.length) {
+        var empty = document.createElement('div');
+        empty.className = 'histEmpty';
+        empty.textContent = 'お気に入りなし';
+        panel.appendChild(empty);
+        return;
+      }
+      list.forEach(function (f) {
+        var row = document.createElement('div');
+        row.className = 'histRow';
+        var label = document.createElement('span');
+        label.className = 'histLabel';
+        label.textContent = f.name;
+        var meta = document.createElement('span');
+        meta.className = 'histMeta';
+        meta.textContent = (f.kind === 'serial')
+          ? 'シリアル ' + f.target + ' @' + f.baud
+          : f.target + ':' + f.port;
+        var x = document.createElement('button');
+        x.className = 'histX';
+        x.textContent = '×';
+        x.title = 'お気に入りから削除';
+        x.onclick = function (e) {
+          e.stopPropagation();
+          fetch('/api/favorites/delete?token=' + encodeURIComponent(TOKEN)
+            + '&name=' + encodeURIComponent(f.name))
+            .then(function () { loadFavorites(); });
+        };
+        row.onclick = function () {
+          applyEntry(f);
+          document.getElementById('favSelect').textContent = f.name + ' ▾';
+          toggleFavPanel(false);
+        };
+        row.appendChild(label);
+        row.appendChild(meta);
+        row.appendChild(x);
+        panel.appendChild(row);
+      });
+    })
+    .catch(function () { });
+}
+
+document.getElementById('favAdd').onclick = function () {
+  var tt = document.getElementById('termtype').value;
+  var name = document.getElementById('favName').value.trim();
+  var url = '/api/favorites/add?token=' + encodeURIComponent(TOKEN) + '&term=' + encodeURIComponent(tt);
+  if (currentType() === 'serial') {
+    var com = document.getElementById('com').value.trim();
+    if (!com) { document.getElementById('favStatus').textContent = 'シリアルポートを入れてください'; return; }
+    if (!name) name = com;
+    url += '&kind=serial&name=' + encodeURIComponent(name)
+      + '&com=' + encodeURIComponent(com)
+      + '&baud=' + encodeURIComponent(document.getElementById('baud').value.trim() || '115200')
+      + '&databits=' + encodeURIComponent(document.getElementById('databits').value)
+      + '&parity=' + encodeURIComponent(document.getElementById('parity').value)
+      + '&stopbits=' + encodeURIComponent(document.getElementById('stopbits').value)
+      + '&flow=' + encodeURIComponent(document.getElementById('flow').value);
+  } else {
+    var target = document.getElementById('target').value.trim();
+    if (!target) { document.getElementById('favStatus').textContent = '接続先を入れてください'; return; }
+    if (!name) name = target;
+    url += '&kind=ssh&name=' + encodeURIComponent(name)
+      + '&target=' + encodeURIComponent(target)
+      + '&port=' + encodeURIComponent(document.getElementById('port').value.trim() || '22');
+  }
+  fetch(url)
+    .then(function (r) {
+      if (!r.ok) throw new Error('bad');
+      document.getElementById('favStatus').textContent = '登録しました: ' + name;
+      document.getElementById('favName').value = '';
+      loadFavorites();
+    })
+    .catch(function () {
+      document.getElementById('favStatus').textContent = '登録に失敗しました';
+    });
+};
+
 function loadHistory() {
   fetch('/api/history?token=' + encodeURIComponent(TOKEN))
     .then(function (r) { return r.json(); })
@@ -1251,24 +1383,7 @@ function loadHistory() {
             .then(function () { loadHistory(); });
         };
         row.onclick = function () {
-          var kind = h.kind || 'ssh';
-          var radio = document.querySelector('input[name="ctype"][value="' + kind + '"]');
-          if (radio) { radio.checked = true; setType(kind); }
-          if (kind === 'serial') {
-            document.getElementById('com').value = h.target;
-            document.getElementById('baud').value = h.baud || 115200;
-            document.getElementById('databits').value = String(h.dataBits || 8);
-            document.getElementById('parity').value = h.parity || 'none';
-            document.getElementById('stopbits').value = h.stopBits || '1';
-            document.getElementById('flow').value = h.flow || 'none';
-          } else {
-            document.getElementById('target').value = h.target;
-            document.getElementById('port').value = h.port;
-          }
-          var sel = document.getElementById('termtype');
-          for (var i = 0; i < sel.options.length; i++) {
-            if (sel.options[i].value === h.term) { sel.selectedIndex = i; break; }
-          }
+          applyEntry(h);
           document.getElementById('histSelect').textContent = h.target + ' ▾';
           toggleHistPanel(false);
         };
@@ -1283,6 +1398,7 @@ function loadHistory() {
 
 loadSessions();
 loadHistory();
+loadFavorites();
 </script>
 </body>
 </html>
@@ -1349,6 +1465,55 @@ function Add-HistoryEntry {
     })
     while ($script:History.Count -gt 20) { $script:History.RemoveAt($script:History.Count - 1) }
     Save-History
+}
+
+
+# ---------------------------------------------------------------------------
+# Favorites: destinations + settings the user explicitly saved, stored as
+# JSON next to this script (webssh-favorites.json). Unlike history (which
+# is automatic), favorites are named and only change when the user says so.
+# ---------------------------------------------------------------------------
+$script:FavoritesFile = Join-Path $PSScriptRoot 'webssh-favorites.json'
+$script:Favorites = New-Object System.Collections.ArrayList
+
+function Save-Favorites {
+    $json = ConvertTo-Json -InputObject @($script:Favorites) -Depth 3
+    [System.IO.File]::WriteAllText($script:FavoritesFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Load-Favorites {
+    if (-not (Test-Path $script:FavoritesFile)) { return }
+    try {
+        $loaded = [System.IO.File]::ReadAllText($script:FavoritesFile) | ConvertFrom-Json
+        foreach ($e in @($loaded)) {
+            if (-not $e.name) { continue }
+            if ($e.kind -eq 'serial') {
+                [void]$script:Favorites.Add([ordered]@{
+                    name = [string]$e.name; kind = 'serial'
+                    target = [string]$e.target; port = [int]$e.port
+                    baud = [int]$e.baud; dataBits = [int]$e.dataBits
+                    parity = [string]$e.parity; stopBits = [string]$e.stopBits
+                    flow = [string]$e.flow; term = [string]$e.term
+                })
+            } else {
+                [void]$script:Favorites.Add([ordered]@{
+                    name = [string]$e.name; kind = 'ssh'
+                    target = [string]$e.target; port = [int]$e.port
+                    term = [string]$e.term
+                })
+            }
+        }
+    } catch { Write-Warning "Favorites file could not be read: $($_.Exception.Message)" }
+}
+
+function Add-Favorite {
+    param([System.Collections.IDictionary]$Entry)
+    for ($i = $script:Favorites.Count - 1; $i -ge 0; $i--) {
+        if ($script:Favorites[$i].name -eq $Entry.name) { $script:Favorites.RemoveAt($i) }
+    }
+    $script:Favorites.Insert(0, $Entry)
+    while ($script:Favorites.Count -gt 50) { $script:Favorites.RemoveAt($script:Favorites.Count - 1) }
+    Save-Favorites
 }
 
 # ---------------------------------------------------------------------------
@@ -2607,6 +2772,7 @@ if ($Token) {
 }
 $script:Sessions = [hashtable]::Synchronized(@{})
 Load-History
+Load-Favorites
 
 function Send-Response {
     param($Context, [byte[]]$Bytes, [string]$ContentType, [int]$Status = 200)
@@ -2679,6 +2845,62 @@ try {
                 }
                 $json = ConvertTo-Json -InputObject @($list) -Compress
                 Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes($json)) 'application/json; charset=utf-8'
+            }
+            elseif ($path -eq '/api/favorites') {
+                Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($script:Favorites) -Compress))) 'application/json; charset=utf-8'
+            }
+            elseif ($path -eq '/api/favorites/add') {
+                $fvName = $req.QueryString['name']
+                $fvKind = $req.QueryString['kind']
+                if ([string]::IsNullOrWhiteSpace($fvName) -or $fvName.Length -gt 100) {
+                    Send-Text $ctx 'invalid name' 400
+                } elseif ($fvKind -eq 'serial') {
+                    $fvCom = $req.QueryString['com']
+                    $fvBaud = 0
+                    [void][int]::TryParse($req.QueryString['baud'], [ref]$fvBaud)
+                    if ($fvCom -notmatch '^(?i:COM\d{1,3})$' -and $fvCom -notmatch '^/[\w\/\.\-]+$') {
+                        Send-Text $ctx 'invalid serial port' 400
+                    } elseif ($fvBaud -lt 300 -or $fvBaud -gt 4000000) {
+                        Send-Text $ctx 'invalid baud rate' 400
+                    } else {
+                        $fvDataBits = 8
+                        if ($req.QueryString['databits'] -match '^[5-8]$') { $fvDataBits = [int]$req.QueryString['databits'] }
+                        $fvParity = $req.QueryString['parity']
+                        if ($fvParity -notin @('none','even','odd','mark','space')) { $fvParity = 'none' }
+                        $fvStop = $req.QueryString['stopbits']
+                        if ($fvStop -notin @('1','15','2')) { $fvStop = '1' }
+                        $fvFlow = $req.QueryString['flow']
+                        if ($fvFlow -notin @('none','rts','xonxoff','both')) { $fvFlow = 'none' }
+                        Add-Favorite -Entry ([ordered]@{
+                            name = $fvName; kind = 'serial'; target = $fvCom; port = $fvBaud
+                            baud = $fvBaud; dataBits = $fvDataBits; parity = $fvParity
+                            stopBits = $fvStop; flow = $fvFlow
+                            term = $req.QueryString['term']
+                        })
+                        Send-Text $ctx 'ok'
+                    }
+                } else {
+                    $fvTarget = $req.QueryString['target']
+                    $fvPort = 0
+                    [void][int]::TryParse($req.QueryString['port'], [ref]$fvPort)
+                    if ($fvTarget -notmatch '^[A-Za-z0-9][A-Za-z0-9.@\-]*$' -or $fvPort -lt 1 -or $fvPort -gt 65535) {
+                        Send-Text $ctx 'invalid target' 400
+                    } else {
+                        Add-Favorite -Entry ([ordered]@{
+                            name = $fvName; kind = 'ssh'; target = $fvTarget; port = $fvPort
+                            term = $req.QueryString['term']
+                        })
+                        Send-Text $ctx 'ok'
+                    }
+                }
+            }
+            elseif ($path -eq '/api/favorites/delete') {
+                $fvName = $req.QueryString['name']
+                for ($i = $script:Favorites.Count - 1; $i -ge 0; $i--) {
+                    if ($script:Favorites[$i].name -eq $fvName) { $script:Favorites.RemoveAt($i) }
+                }
+                Save-Favorites
+                Send-Text $ctx 'ok'
             }
             elseif ($path -eq '/api/history') {
                 Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($script:History) -Compress))) 'application/json; charset=utf-8'
