@@ -838,6 +838,10 @@ $script:PageTemplate = @'
   .histRow .histMeta { color: #888; font-size: 12px; margin-right: 8px; }
   .histRow .histX { padding: 2px 9px; font-size: 13px; }
   .histEmpty { padding: 8px 10px; color: #888; font-size: 13px; }
+  .comWrap { position: relative; }
+  #comDrop { position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+    padding: 2px 10px; font-size: 13px; background: #222; color: #eee;
+    border: 1px solid #444; border-radius: 4px; cursor: pointer; }
   #termView { position: fixed; inset: 0; background: #000; display: none; }
   #term { position: absolute; inset: 0; }
   #backBtn { position: absolute; top: 8px; right: 12px; z-index: 10; opacity: 0.55; }
@@ -869,8 +873,11 @@ $script:PageTemplate = @'
   <div id="serialFields" style="display:none;">
   <div class="field">
     <label>シリアルポート</label>
-    <input id="com" type="text" placeholder="COM3" list="comList" autocomplete="off">
-    <datalist id="comList"></datalist>
+    <div class="comWrap">
+      <input id="com" type="text" placeholder="COM3" autocomplete="off">
+      <button id="comDrop" type="button" title="ポート一覧">▾</button>
+      <div id="comPanel" class="histPanel"></div>
+    </div>
     <div id="comDesc" style="font-size:12px; color:#999; min-height:15px;"></div>
   </div>
   <div class="field">
@@ -1030,6 +1037,51 @@ for (var ti = 0; ti < typeRadios.length; ti++) {
   typeRadios[ti].addEventListener('change', function () { setType(this.value); });
 }
 var serialPorts = [];
+var comPanelOpen = false;
+function toggleComPanel(force) {
+  comPanelOpen = (typeof force === 'boolean') ? force : !comPanelOpen;
+  document.getElementById('comPanel').style.display = comPanelOpen ? 'block' : 'none';
+}
+document.getElementById('comDrop').onclick = function (e) {
+  e.stopPropagation();
+  loadSerialPorts();
+  toggleComPanel();
+};
+document.getElementById('com').addEventListener('click', function () {
+  if (serialPorts.length) toggleComPanel(true);
+});
+document.addEventListener('click', function (e) {
+  if (comPanelOpen && !e.target.closest('.comWrap')) toggleComPanel(false);
+});
+function renderComPanel() {
+  var panel = document.getElementById('comPanel');
+  panel.innerHTML = '';
+  if (!serialPorts.length) {
+    var empty = document.createElement('div');
+    empty.className = 'histEmpty';
+    empty.textContent = 'ポートが見つかりません';
+    panel.appendChild(empty);
+    return;
+  }
+  serialPorts.forEach(function (p) {
+    var row = document.createElement('div');
+    row.className = 'histRow';
+    var label = document.createElement('span');
+    label.className = 'histLabel';
+    label.textContent = p.name;
+    var meta = document.createElement('span');
+    meta.className = 'histMeta';
+    meta.textContent = p.desc || '';
+    row.onclick = function () {
+      document.getElementById('com').value = p.name;
+      updateComDesc();
+      toggleComPanel(false);
+    };
+    row.appendChild(label);
+    row.appendChild(meta);
+    panel.appendChild(row);
+  });
+}
 function updateComDesc() {
   var v = document.getElementById('com').value.trim().toUpperCase();
   var found = null;
@@ -1042,14 +1094,7 @@ function loadSerialPorts() {
     .then(function (r) { return r.json(); })
     .then(function (list) {
       serialPorts = list || [];
-      var dl = document.getElementById('comList');
-      dl.innerHTML = '';
-      serialPorts.forEach(function (p) {
-        var o = document.createElement('option');
-        o.value = p.name;
-        if (p.desc) o.label = p.desc;
-        dl.appendChild(o);
-      });
+      renderComPanel();
       updateComDesc();
     })
     .catch(function () { });
