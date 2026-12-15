@@ -130,6 +130,8 @@ public class ConPtySession : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
 
     private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
@@ -219,6 +221,16 @@ public class ConPtySession : IDisposable
         get { return _hProcess == IntPtr.Zero || WaitForSingleObject(_hProcess, 0) == WAIT_OBJECT_0; }
     }
 
+    public int ExitCode
+    {
+        get
+        {
+            uint code;
+            if (_hProcess != IntPtr.Zero && GetExitCodeProcess(_hProcess, out code)) return (int)code;
+            return -1;
+        }
+    }
+
     public Task WaitForExitAsync()
     {
         IntPtr h = _hProcess;
@@ -263,6 +275,20 @@ public class SshSession : IDisposable
         Target = target;
         TermType = term;
         CreatedUtc = DateTime.UtcNow;
+    }
+
+    public int ExitCodeValue
+    {
+        get
+        {
+            try
+            {
+                if (_pty != null) return _pty.ExitCode;
+                if (_proc != null && _proc.HasExited) return _proc.ExitCode;
+            }
+            catch { }
+            return -1;
+        }
     }
 
     public bool Attached
@@ -342,6 +368,17 @@ public class SshSession : IDisposable
             AppendText("\r\n[webssh] session exited.\r\n");
             System.Net.WebSockets.WebSocket ws;
             lock (_sync) { ws = _ws; _ws = null; }
+            if (ws != null && ws.State == System.Net.WebSockets.WebSocketState.Open)
+            {
+                // Tell the page the exit code before closing, so it can show
+                // ssh's own error output when the connection failed.
+                try
+                {
+                    byte[] note = System.Text.Encoding.UTF8.GetBytes("EXITED " + ExitCodeValue);
+                    ws.SendAsync(new ArraySegment<byte>(note), System.Net.WebSockets.WebSocketMessageType.Text, true, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                }
+                catch { }
+            }
             if (ws != null)
             {
                 try { ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "ssh exited", System.Threading.CancellationToken.None).GetAwaiter().GetResult(); } catch { }
@@ -496,6 +533,12 @@ $script:PageTemplate = @'
     border: 1px solid #555; border-radius: 4px; cursor: pointer; }
   button:hover { background: #333; }
   #status { margin-left: 10px; font-size: 13px; color: #f88; }
+  #errorBox { display: none; margin-top: 16px; border: 1px solid #a33; background: #1a0505;
+    border-radius: 4px; padding: 10px 12px; }
+  #errorBox .errTitle { color: #f88; font-size: 14px; }
+  #errorBox pre { white-space: pre-wrap; word-break: break-all; margin: 6px 0 0;
+    font-size: 13px; color: #fbb; font-family: Consolas, monospace; }
+  #errorClose { float: right; padding: 2px 9px; font-size: 13px; }
   hr { border: none; border-top: 1px solid #333; margin: 28px 0; }
   .sess { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid #222; font-size: 14px; }
   .sess .info { flex: 1; }
@@ -548,6 +591,11 @@ $script:PageTemplate = @'
   <div class="field">
     <button id="connect">接続</button><span id="status"></span>
   </div>
+  <div id="errorBox">
+    <button id="errorClose" title="閉じる">×</button>
+    <div class="errTitle">接続エラー (ssh の出力)</div>
+    <pre id="errorText"></pre>
+  </div>
   <hr>
   <h1 style="font-size:16px;">セッション</h1>
   <div id="sessions">読み込み中...</div>
@@ -569,6 +617,28 @@ term.open(document.getElementById('term'));
 var ws = null;
 var currentSession = null;
 var manualDetach = false;
+var exitCode = null;
+var outputText = '';
+var decoder = new TextDecoder();
+
+function cleanOutput(text, code) {
+  var t = text
+    .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '')
+    .replace(/\x1b[@-Z\\-_]/g, '')
+    .replace(/\r/g, '');
+  var lines = t.split('\n').filter(function (l) { return l.indexOf('[webssh]') < 0; });
+  t = lines.join('\n').trim();
+  return t || ('ssh が終了コード ' + code + ' で終了しました');
+}
+function showError(text) {
+  document.getElementById('errorText').textContent = text;
+  document.getElementById('errorBox').style.display = 'block';
+}
+function hideError() {
+  document.getElementById('errorBox').style.display = 'none';
+}
+document.getElementById('errorClose').onclick = function () { hideError(); };
 
 function setStatus(s) { document.getElementById('status').textContent = s; }
 function showTerm() {
@@ -584,6 +654,9 @@ function showForm() {
 }
 
 function openWs(url) {
+  exitCode = null;
+  outputText = '';
+  hideError();
   showTerm();
   requestAnimationFrame(function () {
     fit.fit();
@@ -593,16 +666,23 @@ function openWs(url) {
     ws.onmessage = function (ev) {
       if (typeof ev.data === 'string') {
         if (ev.data.indexOf('SESSION ') === 0) { currentSession = ev.data.substring(8); }
+        else if (ev.data.indexOf('EXITED ') === 0) { exitCode = parseInt(ev.data.substring(7), 10); }
         else { term.write(ev.data); }
       } else {
         term.write(new Uint8Array(ev.data));
+        outputText += decoder.decode(ev.data, { stream: true });
+        if (outputText.length > 8000) outputText = outputText.substring(outputText.length - 8000);
       }
     };
     ws.onclose = function () {
       ws = null;
-      if (!manualDetach) { term.write('\r\n[webssh] disconnected.\r\n'); }
+      var wasManual = manualDetach;
+      var ec = exitCode;
+      var buf = outputText;
+      if (!wasManual) { term.write('\r\n[webssh] disconnected.\r\n'); }
       manualDetach = false;
       showForm();
+      if (!wasManual && ec !== null && ec !== 0) { showError(cleanOutput(buf, ec)); }
     };
     ws.onerror = function () { setStatus('接続エラー'); };
     term.focus();
