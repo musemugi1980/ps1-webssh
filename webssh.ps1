@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   ps1-webssh - Single-file WebSSH gateway for Windows PowerShell.
 
