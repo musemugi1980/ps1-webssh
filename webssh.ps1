@@ -1738,6 +1738,23 @@ Add-CSharp -Code @'
 using System;
 using System.Net;
 using System.Net.WebSockets;
+
+public static class StopFlag
+{
+    public static volatile bool Stop;
+    private static ConsoleCancelEventHandler _handler;
+    public static void Register()
+    {
+        _handler = delegate(object sender, ConsoleCancelEventArgs e) { e.Cancel = true; Stop = true; };
+        Console.CancelKeyPress += _handler;
+    }
+    public static void Unregister()
+    {
+        if (_handler != null) Console.CancelKeyPress -= _handler;
+        _handler = null;
+    }
+}
+
 public static class WsAccept
 {
     public static WebSocket Accept(HttpListenerContext ctx)
@@ -1801,9 +1818,21 @@ if ($AllowLan) { Write-Warning 'LAN mode: bound on all interfaces. Anyone with t
 Write-Host 'Stop       : Ctrl+C'
 Write-Host ''
 
+# Ctrl+C handling: GetContextAsync().Wait() would block the thread in a raw
+# .NET call that PowerShell cannot interrupt, so Ctrl+C would only take
+# effect when the next request arrived. Poll in short slices and watch a
+# stop event set by a Console.CancelKeyPress handler instead.
+[StopFlag]::Register()
+
 try {
-    while ($listener.IsListening) {
-        $ctx = $listener.GetContextAsync().GetAwaiter().GetResult()
+    while ($listener.IsListening -and -not [StopFlag]::Stop) {
+        $ctxTask = $listener.GetContextAsync()
+        $gotContext = $false
+        while (-not [StopFlag]::Stop) {
+            if ($ctxTask.Wait(100)) { $gotContext = $true; break }
+        }
+        if (-not $gotContext) { break }
+        $ctx = $ctxTask.GetAwaiter().GetResult()
         $req = $ctx.Request
         $path = $req.Url.AbsolutePath
         try {
@@ -1859,6 +1888,8 @@ try {
         }
     }
 } finally {
+    [StopFlag]::Unregister()
     $listener.Stop()
     $listener.Close()
+    Write-Host 'Stopped.'
 }

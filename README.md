@@ -82,6 +82,10 @@ Open       : http://localhost:8080/?token=xxxxxxxx...
   （パイプモード）: 新規接続 / TERM 伝達 / 入出力 / 切断後のセッション
   維持 / 再開時のスクロールバック再生 / 複数同時セッション /
   終了検出 / セッション終了 API。
+- Ctrl+C が効かない問題（メインループが `GetContextAsync().GetResult()` で
+  ブロックし、PowerShell が割り込めなかった）を修正済み。
+  100ms 刻みのポーリング + C# 側の CancelKeyPress ハンドラで停止します。
+  実コンソール（PTY）での Ctrl+C → 正常終了を確認済み。
 - Windows PowerShell 5.1 では初版に互換性バグがありました
   （`const IntPtr` が C# 5 コンパイラで通らない / ConcurrentDictionary が
   既定で解決できない）。修正済みで、埋め込み C# は C# 5 言語規則での
