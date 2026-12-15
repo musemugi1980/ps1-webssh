@@ -54,12 +54,22 @@ $ErrorActionPreference = 'Stop'
 # and a smaller default reference set, so the WebSocket assemblies must be
 # named explicitly there; PowerShell 7 resolves them by default.
 function Add-CSharp {
-    param([string]$Code)
+    param([string]$Code, [string[]]$ExtraRefs = @())
     if ($PSVersionTable.PSVersion.Major -le 5) {
         Add-Type -TypeDefinition $Code -Language CSharp -ErrorAction Stop `
-            -ReferencedAssemblies @('System.Net.Http.dll', 'System.Net.WebSockets.dll')
+            -ReferencedAssemblies (@('System.Net.Http.dll', 'System.Net.WebSockets.dll') + $ExtraRefs)
     } else {
-        Add-Type -TypeDefinition $Code -Language CSharp -ErrorAction Stop
+        if ($ExtraRefs.Count -gt 0) {
+            # PowerShell 7: -ReferencedAssemblies REPLACES the default set,
+            # so rebuild it from the bundled reference assemblies and add
+            # the extras (e.g. System.IO.Ports.dll from $PSHOME).
+            $refDir = Join-Path $PSHOME 'ref'
+            $allRefs = @(Get-ChildItem $refDir -Filter '*.dll' | ForEach-Object { $_.FullName }) + $ExtraRefs
+            Add-Type -TypeDefinition $Code -Language CSharp -ErrorAction Stop `
+                -ReferencedAssemblies $allRefs
+        } else {
+            Add-Type -TypeDefinition $Code -Language CSharp -ErrorAction Stop
+        }
     }
 }
 
@@ -516,6 +526,271 @@ public class SshSession : IDisposable
 if (-not $script:ConPtyAvailable) {
     Write-Host 'ConPTY     : not available (pipe mode - basic shell only)'
 }
+# ---------------------------------------------------------------------------
+# Serial port session: same attach/detach/scrollback model as SshSession,
+# but the byte stream is a System.IO.Ports.SerialPort instead of ssh.exe.
+# Loaded separately because System.IO.Ports is not referenced by default.
+# ---------------------------------------------------------------------------
+$script:SerialAvailable = $false
+$serialCode = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+
+public class SerialSession : IDisposable
+{
+    private const int MaxBufBytes = 512 * 1024;
+    private readonly object _sync = new object();
+    private readonly List<byte[]> _chunks = new List<byte[]>();
+    private int _bufBytes;
+    private System.Net.WebSockets.WebSocket _ws;
+    private System.IO.Ports.SerialPort _port;
+    private bool _disposed;
+    private bool _error;
+
+    public string Id { get; private set; }
+    public string Target { get; private set; }
+    public string PortName { get; private set; }
+    public string TermType { get; private set; }
+    public DateTime CreatedUtc { get; private set; }
+    public bool Exited { get; private set; }
+
+    public SerialSession(string portName, string description, string term)
+    {
+        Id = Guid.NewGuid().ToString("N");
+        PortName = portName;
+        Target = description;
+        TermType = term;
+        CreatedUtc = DateTime.UtcNow;
+    }
+
+    public bool Attached
+    {
+        get { lock (_sync) { return _ws != null && _ws.State == System.Net.WebSockets.WebSocketState.Open; } }
+    }
+
+    public int ExitCodeValue
+    {
+        get { return Exited ? (_error ? 1 : 0) : -1; }
+    }
+
+    private static System.IO.Ports.Parity ParseParity(string s)
+    {
+        switch ((s ?? "none").ToLowerInvariant())
+        {
+            case "even": return System.IO.Ports.Parity.Even;
+            case "odd": return System.IO.Ports.Parity.Odd;
+            case "mark": return System.IO.Ports.Parity.Mark;
+            case "space": return System.IO.Ports.Parity.Space;
+            default: return System.IO.Ports.Parity.None;
+        }
+    }
+
+    private static System.IO.Ports.StopBits ParseStopBits(string s)
+    {
+        switch (s)
+        {
+            case "15": return System.IO.Ports.StopBits.OnePointFive;
+            case "2": return System.IO.Ports.StopBits.Two;
+            default: return System.IO.Ports.StopBits.One;
+        }
+    }
+
+    private static System.IO.Ports.Handshake ParseFlow(string s)
+    {
+        switch ((s ?? "none").ToLowerInvariant())
+        {
+            case "rts": return System.IO.Ports.Handshake.RequestToSend;
+            case "xonxoff": return System.IO.Ports.Handshake.XOnXOff;
+            case "both": return System.IO.Ports.Handshake.RequestToSendXOnXOff;
+            default: return System.IO.Ports.Handshake.None;
+        }
+    }
+
+    // Returns null on success, an error message otherwise.
+    public string Start(int baud, int dataBits, string parity, string stopBits, string flow)
+    {
+        try
+        {
+            var p = new System.IO.Ports.SerialPort(PortName, baud);
+            p.DataBits = dataBits;
+            p.Parity = ParseParity(parity);
+            p.StopBits = ParseStopBits(stopBits);
+            p.Handshake = ParseFlow(flow);
+            p.Open();
+            // Assert DTR/RTS for devices that need them, but best-effort:
+            // some ports (ptys, certain adapters) reject the modem ioctls,
+            // and that must not fail the whole connection.
+            try { p.DtrEnable = true; } catch { }
+            try { p.RtsEnable = true; } catch { }
+            _port = p;
+            var t = new Thread(ReadLoop);
+            t.IsBackground = true;
+            t.Start();
+            return null;
+        }
+        catch (Exception ex) { return ex.Message; }
+    }
+
+    private void ReadLoop()
+    {
+        string error = null;
+        try
+        {
+            var stream = _port.BaseStream;
+            byte[] buf = new byte[4096];
+            while (!_disposed)
+            {
+                int n = stream.Read(buf, 0, buf.Length);
+                if (n <= 0) break;
+                byte[] chunk = new byte[n];
+                Array.Copy(buf, chunk, n);
+                AppendAndSend(chunk);
+            }
+        }
+        catch (Exception ex) { if (!_disposed) error = ex.Message; }
+        Finish(error);
+    }
+
+    private void Finish(string error)
+    {
+        if (_disposed || Exited) return;
+        Exited = true;
+        _error = (error != null);
+        if (error != null) AppendText("\r\n[webssh] serial error: " + error + "\r\n");
+        else AppendText("\r\n[webssh] serial port closed.\r\n");
+        System.Net.WebSockets.WebSocket ws;
+        lock (_sync) { ws = _ws; _ws = null; }
+        if (ws != null && ws.State == System.Net.WebSockets.WebSocketState.Open)
+        {
+            try
+            {
+                byte[] note = System.Text.Encoding.UTF8.GetBytes("EXITED " + ExitCodeValue);
+                ws.SendAsync(new ArraySegment<byte>(note), System.Net.WebSockets.WebSocketMessageType.Text, true, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            }
+            catch { }
+        }
+        if (ws != null)
+        {
+            try { ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "serial closed", System.Threading.CancellationToken.None).GetAwaiter().GetResult(); } catch { }
+            try { ws.Dispose(); } catch { }
+        }
+    }
+
+    private void AppendText(string text)
+    {
+        AppendAndSend(System.Text.Encoding.UTF8.GetBytes(text));
+    }
+
+    private void AppendAndSend(byte[] chunk)
+    {
+        lock (_sync)
+        {
+            _chunks.Add(chunk);
+            _bufBytes += chunk.Length;
+            while (_bufBytes > MaxBufBytes && _chunks.Count > 1)
+            {
+                _bufBytes -= _chunks[0].Length;
+                _chunks.RemoveAt(0);
+            }
+            if (_ws != null && _ws.State == System.Net.WebSockets.WebSocketState.Open)
+            {
+                try
+                {
+                    _ws.SendAsync(new ArraySegment<byte>(chunk), System.Net.WebSockets.WebSocketMessageType.Binary, true, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                }
+                catch { _ws = null; }
+            }
+        }
+    }
+
+    public void Attach(System.Net.WebSockets.WebSocket ws)
+    {
+        lock (_sync)
+        {
+            if (_ws != null && _ws.State == System.Net.WebSockets.WebSocketState.Open)
+            {
+                try { _ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "replaced", System.Threading.CancellationToken.None).GetAwaiter().GetResult(); } catch { }
+            }
+            _ws = ws;
+            foreach (byte[] chunk in _chunks)
+            {
+                try { ws.SendAsync(new ArraySegment<byte>(chunk), System.Net.WebSockets.WebSocketMessageType.Binary, true, System.Threading.CancellationToken.None).GetAwaiter().GetResult(); }
+                catch { _ws = null; break; }
+            }
+        }
+        var captured = ws;
+        var t = new Thread(delegate() { ReceiveLoop(captured); });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    private void ReceiveLoop(System.Net.WebSockets.WebSocket ws)
+    {
+        byte[] buf = new byte[4096];
+        var seg = new ArraySegment<byte>(buf);
+        try
+        {
+            while (!_disposed && ws.State == System.Net.WebSockets.WebSocketState.Open)
+            {
+                var ms = new MemoryStream();
+                System.Net.WebSockets.WebSocketReceiveResult result;
+                do
+                {
+                    result = ws.ReceiveAsync(seg, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                    if (result.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) throw new InvalidOperationException("client closed");
+                    ms.Write(buf, 0, result.Count);
+                } while (!result.EndOfMessage);
+                byte[] data = ms.ToArray();
+                ms.Dispose();
+                if (data.Length == 0) continue;
+                if (data[0] == 1) continue; // resize control: serial has no size
+                SendInput(data);
+            }
+        }
+        catch { }
+        lock (_sync) { if (_ws == ws) _ws = null; }
+    }
+
+    public void SendInput(byte[] data)
+    {
+        try
+        {
+            if (_port != null && _port.IsOpen) _port.BaseStream.Write(data, 0, data.Length);
+        }
+        catch (Exception ex) { Finish(ex.Message); }
+    }
+
+    public void Resize(short cols, short rows) { }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        System.Net.WebSockets.WebSocket ws;
+        lock (_sync) { ws = _ws; _ws = null; }
+        if (ws != null) { try { ws.Dispose(); } catch { } }
+        if (_port != null)
+        {
+            try { _port.Close(); } catch { }
+            try { _port.Dispose(); } catch { }
+            _port = null;
+        }
+    }
+}
+'@
+try {
+    $portsRefs = @()
+    $portsDll = Join-Path $PSHOME 'System.IO.Ports.dll'
+    if (Test-Path $portsDll) { $portsRefs = @($portsDll) }
+    Add-CSharp -Code $serialCode -ExtraRefs $portsRefs
+    $script:SerialAvailable = $true
+    Write-Host 'Serial     : available'
+} catch {
+    Write-Host "Serial     : not available ($($_.Exception.Message))"
+}
+
 
 # ---------------------------------------------------------------------------
 # Terminal page (served from memory; xterm.js is embedded below)
@@ -573,6 +848,12 @@ $script:PageTemplate = @'
 <div id="formView">
   <h1>ps1-webssh</h1>
   <div class="field">
+    <label>接続種別</label>
+    <label style="display:inline-block; margin-right:14px;"><input type="radio" name="ctype" value="ssh" checked> SSH</label>
+    <label style="display:inline-block;"><input type="radio" name="ctype" value="serial"> シリアル</label>
+  </div>
+  <div id="sshFields">
+  <div class="field">
     <label>接続先 (ホスト名だけ、または ユーザー名@ホスト)</label>
     <input id="target" type="text" placeholder="192.168.0.10" autocomplete="off">
   </div>
@@ -583,6 +864,44 @@ $script:PageTemplate = @'
   <div class="field">
     <label>ポート</label>
     <input id="port" class="port" type="number" value="22">
+  </div>
+  </div>
+  <div id="serialFields" style="display:none;">
+  <div class="field">
+    <label>シリアルポート</label>
+    <input id="com" type="text" placeholder="COM3" list="comList" autocomplete="off">
+    <datalist id="comList"></datalist>
+  </div>
+  <div class="field">
+    <label>ボーレート</label>
+    <input id="baud" type="text" value="115200" list="baudList" autocomplete="off">
+    <datalist id="baudList">
+      <option value="9600"></option><option value="19200"></option>
+      <option value="38400"></option><option value="57600"></option>
+      <option value="115200"></option><option value="230400"></option>
+      <option value="460800"></option><option value="921600"></option>
+    </datalist>
+  </div>
+  <div class="field">
+    <label>データビット / パリティ / ストップビット / フロー制御</label>
+    <select id="databits">
+      <option value="8" selected>8</option><option value="7">7</option>
+      <option value="6">6</option><option value="5">5</option>
+    </select>
+    <select id="parity">
+      <option value="none" selected>なし</option><option value="even">偶数</option>
+      <option value="odd">奇数</option><option value="mark">マーク</option>
+      <option value="space">スペース</option>
+    </select>
+    <select id="stopbits">
+      <option value="1" selected>1</option><option value="15">1.5</option>
+      <option value="2">2</option>
+    </select>
+    <select id="flow">
+      <option value="none" selected>なし</option><option value="rts">RTS/CTS</option>
+      <option value="xonxoff">XON/XOFF</option><option value="both">両方</option>
+    </select>
+  </div>
   </div>
   <div class="field">
     <label>ターミナル種別 (TERM)</label>
@@ -600,7 +919,7 @@ $script:PageTemplate = @'
   </div>
   <div id="errorBox">
     <button id="errorClose" title="閉じる">×</button>
-    <div class="errTitle">接続エラー (ssh の出力)</div>
+    <div class="errTitle">接続エラー (相手側の出力)</div>
     <pre id="errorText"></pre>
   </div>
   <hr>
@@ -696,22 +1015,66 @@ function openWs(url) {
   });
 }
 
+function currentType() {
+  var r = document.querySelector('input[name="ctype"]:checked');
+  return r ? r.value : 'ssh';
+}
+function setType(t) {
+  document.getElementById('sshFields').style.display = (t === 'ssh') ? 'block' : 'none';
+  document.getElementById('serialFields').style.display = (t === 'serial') ? 'block' : 'none';
+  if (t === 'serial') loadSerialPorts();
+}
+var typeRadios = document.querySelectorAll('input[name="ctype"]');
+for (var ti = 0; ti < typeRadios.length; ti++) {
+  typeRadios[ti].addEventListener('change', function () { setType(this.value); });
+}
+function loadSerialPorts() {
+  fetch('/api/serialports?token=' + encodeURIComponent(TOKEN))
+    .then(function (r) { return r.json(); })
+    .then(function (names) {
+      var dl = document.getElementById('comList');
+      dl.innerHTML = '';
+      names.forEach(function (n) {
+        var o = document.createElement('option');
+        o.value = n;
+        dl.appendChild(o);
+      });
+    })
+    .catch(function () { });
+}
+
 document.getElementById('connect').onclick = function () {
-  var target = document.getElementById('target').value.trim();
-  var user = '', host = target;
-  var at = target.lastIndexOf('@');
-  if (at >= 0) { user = target.substring(0, at); host = target.substring(at + 1); }
-  if (!host) { setStatus('ホスト名を入れてください'); return; }
-  var port = document.getElementById('port').value.trim() || '22';
   var tt = document.getElementById('termtype').value;
+  var url;
+  if (currentType() === 'serial') {
+    var com = document.getElementById('com').value.trim();
+    if (!com) { setStatus('シリアルポートを入れてください'); return; }
+    var baud = document.getElementById('baud').value.trim() || '115200';
+    url = 'ws://' + location.host + '/ws?token=' + encodeURIComponent(TOKEN)
+      + '&type=serial'
+      + '&com=' + encodeURIComponent(com)
+      + '&baud=' + encodeURIComponent(baud)
+      + '&databits=' + encodeURIComponent(document.getElementById('databits').value)
+      + '&parity=' + encodeURIComponent(document.getElementById('parity').value)
+      + '&stopbits=' + encodeURIComponent(document.getElementById('stopbits').value)
+      + '&flow=' + encodeURIComponent(document.getElementById('flow').value)
+      + '&term=' + encodeURIComponent(tt);
+  } else {
+    var target = document.getElementById('target').value.trim();
+    var user = '', host = target;
+    var at = target.lastIndexOf('@');
+    if (at >= 0) { user = target.substring(0, at); host = target.substring(at + 1); }
+    if (!host) { setStatus('ホスト名を入れてください'); return; }
+    var port = document.getElementById('port').value.trim() || '22';
+    url = 'ws://' + location.host + '/ws?token=' + encodeURIComponent(TOKEN)
+      + '&host=' + encodeURIComponent(host)
+      + '&user=' + encodeURIComponent(user)
+      + '&port=' + encodeURIComponent(port)
+      + '&term=' + encodeURIComponent(tt);
+  }
   setStatus('');
   term.clear();
   currentSession = null;
-  var url = 'ws://' + location.host + '/ws?token=' + encodeURIComponent(TOKEN)
-    + '&host=' + encodeURIComponent(host)
-    + '&user=' + encodeURIComponent(user)
-    + '&port=' + encodeURIComponent(port)
-    + '&term=' + encodeURIComponent(tt);
   openWs(url);
 };
 
@@ -815,7 +1178,9 @@ function loadHistory() {
         label.textContent = h.target;
         var meta = document.createElement('span');
         meta.className = 'histMeta';
-        meta.textContent = ':' + h.port + ' / ' + h.term;
+        meta.textContent = (h.kind === 'serial')
+          ? ' シリアル ' + h.baud + 'bps / ' + h.term
+          : ':' + h.port + ' / ' + h.term;
         var x = document.createElement('button');
         x.className = 'histX';
         x.textContent = '×';
@@ -823,13 +1188,26 @@ function loadHistory() {
         x.onclick = function (e) {
           e.stopPropagation();
           fetch('/api/history/delete?token=' + encodeURIComponent(TOKEN)
+            + '&kind=' + encodeURIComponent(h.kind || 'ssh')
             + '&target=' + encodeURIComponent(h.target)
             + '&port=' + encodeURIComponent(h.port))
             .then(function () { loadHistory(); });
         };
         row.onclick = function () {
-          document.getElementById('target').value = h.target;
-          document.getElementById('port').value = h.port;
+          var kind = h.kind || 'ssh';
+          var radio = document.querySelector('input[name="ctype"][value="' + kind + '"]');
+          if (radio) { radio.checked = true; setType(kind); }
+          if (kind === 'serial') {
+            document.getElementById('com').value = h.target;
+            document.getElementById('baud').value = h.baud || 115200;
+            document.getElementById('databits').value = String(h.dataBits || 8);
+            document.getElementById('parity').value = h.parity || 'none';
+            document.getElementById('stopbits').value = h.stopBits || '1';
+            document.getElementById('flow').value = h.flow || 'none';
+          } else {
+            document.getElementById('target').value = h.target;
+            document.getElementById('port').value = h.port;
+          }
           var sel = document.getElementById('termtype');
           for (var i = 0; i < sel.options.length; i++) {
             if (sel.options[i].value === h.term) { sel.selectedIndex = i; break; }
@@ -883,9 +1261,17 @@ function Load-History {
     try {
         $loaded = [System.IO.File]::ReadAllText($script:HistoryFile) | ConvertFrom-Json
         foreach ($e in @($loaded)) {
-            if ($e.target) {
+            if ($e.target -and $e.kind -eq 'serial') {
                 [void]$script:History.Add([ordered]@{
-                    target = [string]$e.target; port = [int]$e.port
+                    kind = 'serial'; target = [string]$e.target; port = [int]$e.port
+                    baud = [int]$e.baud; dataBits = [int]$e.dataBits
+                    parity = [string]$e.parity; stopBits = [string]$e.stopBits
+                    flow = [string]$e.flow
+                    term = [string]$e.term; lastUsed = [string]$e.lastUsed
+                })
+            } elseif ($e.target) {
+                [void]$script:History.Add([ordered]@{
+                    kind = 'ssh'; target = [string]$e.target; port = [int]$e.port
                     term = [string]$e.term; lastUsed = [string]$e.lastUsed
                 })
             }
@@ -901,7 +1287,7 @@ function Add-HistoryEntry {
         }
     }
     $script:History.Insert(0, [ordered]@{
-        target = $Target; port = $PortNum; term = $TermType
+        kind = 'ssh'; target = $Target; port = $PortNum; term = $TermType
         lastUsed = [DateTime]::UtcNow.ToString('o')
     })
     while ($script:History.Count -gt 20) { $script:History.RemoveAt($script:History.Count - 1) }
@@ -981,6 +1367,100 @@ function Invoke-SshSession {
     $script:Sessions[$s.Id] = $s
     Add-HistoryEntry -Target $target -PortNum $portNum -TermType $term
     Write-Host "Session    : new $target`:$portNum term=$term (${cols}x${rows}) id=$($s.Id)"
+    Send-WsText "SESSION $($s.Id)" $false
+    $s.Attach($ws)
+}
+
+
+function Add-SerialHistoryEntry {
+    param([string]$Com, [int]$Baud, [int]$DataBits, [string]$Parity,
+          [string]$StopBits, [string]$Flow, [string]$TermType)
+    for ($i = $script:History.Count - 1; $i -ge 0; $i--) {
+        $h = $script:History[$i]
+        if ($h.kind -eq 'serial' -and $h.target -eq $Com -and $h.baud -eq $Baud) {
+            $script:History.RemoveAt($i)
+        }
+    }
+    $script:History.Insert(0, [ordered]@{
+        kind = 'serial'; target = $Com; port = $Baud; baud = $Baud
+        dataBits = $DataBits; parity = $Parity; stopBits = $StopBits
+        flow = $Flow; term = $TermType
+        lastUsed = [DateTime]::UtcNow.ToString('o')
+    })
+    while ($script:History.Count -gt 20) { $script:History.RemoveAt($script:History.Count - 1) }
+    Save-History
+}
+
+# ---------------------------------------------------------------------------
+# Browser WebSocket <-> serial port session. Same registry as ssh sessions,
+# so resume / list / close work the same way.
+# ---------------------------------------------------------------------------
+function Invoke-SerialSession {
+    param($WebSocket, $Request)
+
+    $ws = $WebSocket
+    $q = $Request.QueryString
+    $ct = [System.Threading.CancellationToken]::None
+
+    function Send-WsText([string]$Text, [bool]$Close) {
+        try {
+            $b = [System.Text.Encoding]::UTF8.GetBytes($Text)
+            $ws.SendAsync([System.ArraySegment[byte]]::new($b), [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $ct).GetAwaiter().GetResult() | Out-Null
+            if ($Close) { $ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'done', $ct).GetAwaiter().GetResult() | Out-Null }
+        } catch { }
+    }
+
+    # Resume an existing session
+    $sessionId = $q['session']
+    if ($sessionId) {
+        $s = $script:Sessions[$sessionId]
+        if ($s) {
+            Write-Host "Session    : resume $($s.Target) ($sessionId)"
+            Send-WsText "SESSION $sessionId" $false
+            $s.Attach($ws)
+        } else {
+            Send-WsText 'Error: session not found (server restarted?)' $true
+        }
+        return
+    }
+
+    if (-not $script:SerialAvailable) {
+        Send-WsText 'Error: serial support is not available on this server' $true
+        return
+    }
+
+    $com = $q['com']
+    if ($com -notmatch '^(?i:COM\d{1,3})$' -and $com -notmatch '^/[\w\/\.\-]+$' -and $com -notmatch '^\\\\\.\\COM\d{1,3}$') {
+        Send-WsText 'Error: invalid serial port' $true; return
+    }
+    $baud = 115200
+    if ($q['baud'] -match '^\d+$') { $baud = [int]$q['baud'] }
+    if ($baud -lt 300 -or $baud -gt 4000000) { Send-WsText 'Error: invalid baud rate' $true; return }
+    $dataBits = 8
+    if ($q['databits'] -match '^[5-8]$') { $dataBits = [int]$q['databits'] }
+    $parity = $q['parity']
+    if ($parity -notin @('none','even','odd','mark','space')) { $parity = 'none' }
+    $stopBits = $q['stopbits']
+    if ($stopBits -notin @('1','15','2')) { $stopBits = '1' }
+    $flow = $q['flow']
+    if ($flow -notin @('none','rts','xonxoff','both')) { $flow = 'none' }
+    $term = $q['term']
+    if ($term -notmatch '^[A-Za-z0-9][A-Za-z0-9\-]*$') { $term = 'xterm-256color' }
+
+    $parityLetter = @{ none = 'N'; even = 'E'; odd = 'O'; mark = 'M'; space = 'S' }[$parity]
+    $stopLabel = @{ '1' = '1'; '15' = '1.5'; '2' = '2' }[$stopBits]
+    $desc = "serial $com @${baud} ${dataBits}${parityLetter}${stopLabel}"
+
+    $s = New-Object SerialSession($com, $desc, $term)
+    $startErr = $s.Start($baud, $dataBits, $parity, $stopBits, $flow)
+    if ($startErr) {
+        Send-WsText "Error: $startErr" $true
+        $s.Dispose()
+        return
+    }
+    $script:Sessions[$s.Id] = $s
+    Add-SerialHistoryEntry -Com $com -Baud $baud -DataBits $dataBits -Parity $parity -StopBits $stopBits -Flow $flow -TermType $term
+    Write-Host "Session    : new $desc term=$term id=$($s.Id)"
     Send-WsText "SESSION $($s.Id)" $false
     $s.Attach($ws)
 }
@@ -2095,15 +2575,27 @@ try {
                 $json = ConvertTo-Json -InputObject @($list) -Compress
                 Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes($json)) 'application/json; charset=utf-8'
             }
+            elseif ($path -eq '/api/serialports') {
+                $names = @()
+                if ($script:SerialAvailable) {
+                    $names = @([System.IO.Ports.SerialPort]::GetPortNames() | Sort-Object)
+                }
+                $json = ConvertTo-Json -InputObject @($names) -Compress
+                Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes($json)) 'application/json; charset=utf-8'
+            }
             elseif ($path -eq '/api/history') {
                 Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($script:History) -Compress))) 'application/json; charset=utf-8'
             }
             elseif ($path -eq '/api/history/delete') {
                 $hTarget = $req.QueryString['target']
+                $hKind = $req.QueryString['kind']
+                if ($hKind -ne 'serial') { $hKind = 'ssh' }
                 $hPort = 0
                 [void][int]::TryParse($req.QueryString['port'], [ref]$hPort)
                 for ($i = $script:History.Count - 1; $i -ge 0; $i--) {
-                    if ($script:History[$i].target -eq $hTarget -and $script:History[$i].port -eq $hPort) {
+                    $entryKind = $script:History[$i].kind
+                    if (-not $entryKind) { $entryKind = 'ssh' }
+                    if ($entryKind -eq $hKind -and $script:History[$i].target -eq $hTarget -and $script:History[$i].port -eq $hPort) {
                         $script:History.RemoveAt($i)
                     }
                 }
@@ -2125,7 +2617,11 @@ try {
             elseif ($path -eq '/ws') {
                 if (-not $req.IsWebSocketRequest) { Send-Text $ctx 'WebSocket required' 400; continue }
                 $ws = [WsAccept]::Accept($ctx)
-                Invoke-SshSession -WebSocket $ws -Request $req
+                if ($req.QueryString['type'] -eq 'serial') {
+                    Invoke-SerialSession -WebSocket $ws -Request $req
+                } else {
+                    Invoke-SshSession -WebSocket $ws -Request $req
+                }
             }
             elseif ($path -eq '/' -or $path -eq '/index.html') {
                 $html = $script:PageTemplate.Replace('__TOKEN__', $script:Token)
