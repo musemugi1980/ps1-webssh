@@ -70,6 +70,12 @@ Open       : http://localhost:8080/?token=xxxxxxxx...
 - Windows 以外で実行した場合はパイプモード（基本的なシェル操作のみ、
   ssh の診断出力は stderr も中継）にフォールバックします
 
+## ライセンス
+
+- 本プロジェクト自体: **MIT License**（`LICENSE` 参照）
+- 埋め込み済みの xterm.js / @xterm/addon-fit: MIT License
+  （全文は `THIRD-PARTY-NOTICES.md` と `webssh.ps1` 内のコメントに同梱）
+
 ## 検証状況
 
 - Linux 上の PowerShell 7.4 + ローカル sshd で E2E 検証済み
