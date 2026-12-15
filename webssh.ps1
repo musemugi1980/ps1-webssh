@@ -339,7 +339,7 @@ public class SshSession : IDisposable
             catch { }
             if (_disposed) return;
             Exited = true;
-            AppendText("\r\n[webssh] session exited. You can close this session from the list.\r\n");
+            AppendText("\r\n[webssh] session exited.\r\n");
             System.Net.WebSockets.WebSocket ws;
             lock (_sync) { ws = _ws; _ws = null; }
             if (ws != null)
@@ -694,6 +694,22 @@ function Test-TargetParams {
     if (-not [int]::TryParse($PortText, [ref]$p) -or $p -lt 1 -or $p -gt 65535) { return 'invalid port' }
     $PortOut.Value = $p
     return $null
+}
+
+# ---------------------------------------------------------------------------
+# Remove sessions whose ssh has exited and which no browser is attached to.
+# An exited session has nothing left to offer in the UI (resume is not
+# possible), so it should not linger in the list waiting for a manual close.
+# ---------------------------------------------------------------------------
+function Sweep-Sessions {
+    foreach ($key in @($script:Sessions.Keys)) {
+        $s = $script:Sessions[$key]
+        if ($s -and $s.Exited -and -not $s.Attached) {
+            $script:Sessions.Remove($key)
+            $s.Dispose()
+            Write-Host "Session    : auto-removed after exit ($($s.Target))"
+        }
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -1843,6 +1859,7 @@ try {
                 continue
             }
             if ($path -eq '/api/sessions') {
+                Sweep-Sessions
                 $list = @()
                 foreach ($key in @($script:Sessions.Keys)) {
                     $s = $script:Sessions[$key]
