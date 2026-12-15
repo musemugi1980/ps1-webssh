@@ -482,7 +482,7 @@ $script:PageTemplate = @'
 <head>
 <meta charset="utf-8">
 <title>ps1-webssh</title>
-<link rel="stylesheet" href="/assets/xterm.css">
+<link rel="stylesheet" href="/assets/xterm.css?token=__TOKEN__">
 <style>
   html, body { margin: 0; padding: 0; background: #000; color: #ddd; font-family: sans-serif; }
   #formView { max-width: 560px; margin: 40px auto; padding: 0 20px; }
@@ -540,8 +540,8 @@ $script:PageTemplate = @'
   <div id="term"></div>
   <button id="backBtn" title="切断して一覧へ戻る (セッションは残ります)">← 一覧へ</button>
 </div>
-<script src="/assets/xterm.js"></script>
-<script src="/assets/fit.js"></script>
+<script src="/assets/xterm.js?token=__TOKEN__"></script>
+<script src="/assets/fit.js?token=__TOKEN__"></script>
 <script>
 var TOKEN = '__TOKEN__';
 var term = new Terminal({ cursorBlink: true, fontSize: 14, fontFamily: 'Consolas, monospace',
