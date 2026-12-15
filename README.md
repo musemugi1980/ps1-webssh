@@ -82,5 +82,8 @@ Open       : http://localhost:8080/?token=xxxxxxxx...
   （パイプモード）: 新規接続 / TERM 伝達 / 入出力 / 切断後のセッション
   維持 / 再開時のスクロールバック再生 / 複数同時セッション /
   終了検出 / セッション終了 API。
-- Windows の ConPTY 経路はコードはコンパイル確認済みですが、
-  実機 Windows での動作確認は未実施です。
+- Windows PowerShell 5.1 では初版に互換性バグがありました
+  （`const IntPtr` が C# 5 コンパイラで通らない / ConcurrentDictionary が
+  既定で解決できない）。修正済みで、埋め込み C# は C# 5 言語規則での
+  コンパイル確認済み、PS 7.4 での E2E も再パスしています。
+  実機 Windows での再確認は未実施です。

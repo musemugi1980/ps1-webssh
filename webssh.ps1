@@ -43,6 +43,19 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Add-Type wrapper. Windows PowerShell 5.1 compiles with the C# 5 compiler
+# and a smaller default reference set, so the WebSocket assemblies must be
+# named explicitly there; PowerShell 7 resolves them by default.
+function Add-CSharp {
+    param([string]$Code)
+    if ($PSVersionTable.PSVersion.Major -le 5) {
+        Add-Type -TypeDefinition $Code -Language CSharp -ErrorAction Stop `
+            -ReferencedAssemblies @('System.Net.Http.dll', 'System.Net.WebSockets.dll')
+    } else {
+        Add-Type -TypeDefinition $Code -Language CSharp -ErrorAction Stop
+    }
+}
+
 # ---------------------------------------------------------------------------
 # Locate ssh client
 # ---------------------------------------------------------------------------
@@ -121,7 +134,7 @@ public class ConPtySession : IDisposable
 
     private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
-    private const IntPtr PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = (IntPtr)0x00020016;
+    private static readonly IntPtr PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = (IntPtr)0x00020016;
     private const uint WAIT_OBJECT_0 = 0x00000000;
     private const uint INFINITE = 0xFFFFFFFF;
 
@@ -447,7 +460,7 @@ public class SshSession : IDisposable
 }
 '@
     try {
-        Add-Type -TypeDefinition $conPtyCode -Language CSharp -ErrorAction Stop
+        Add-CSharp -Code $conPtyCode
         if ($onWindows) {
             $script:ConPtyAvailable = $true
             Write-Host 'ConPTY     : available (interactive terminal mode)'
@@ -705,8 +718,8 @@ function Invoke-SshSession {
     # Resume an existing session
     $sessionId = $q['session']
     if ($sessionId) {
-        $s = $null
-        if ($script:Sessions.TryGetValue($sessionId, [ref]$s)) {
+        $s = $script:Sessions[$sessionId]
+        if ($s) {
             Write-Host "Session    : resume $($s.Target) ($sessionId)"
             Send-WsText "SESSION $sessionId" $false
             $s.Attach($ws)
@@ -1721,7 +1734,7 @@ rPeB6/yyX0hZOgIn/3fP/W3+spPEnh5BJwvSW4jJVZ5/xaJfhgJu6Q9Fon779LN6/mMh4OYfWb9e9PMG
 # subProtocol argument into an empty string, which HttpListener rejects;
 # in C# the null is passed through as-is.
 # ---------------------------------------------------------------------------
-Add-Type -TypeDefinition @'
+Add-CSharp -Code @'
 using System;
 using System.Net;
 using System.Net.WebSockets;
@@ -1732,7 +1745,7 @@ public static class WsAccept
         return ctx.AcceptWebSocketAsync(null, TimeSpan.FromMinutes(2)).GetAwaiter().GetResult().WebSocket;
     }
 }
-'@ -Language CSharp
+'@
 
 # ---------------------------------------------------------------------------
 # Decode embedded assets
@@ -1759,7 +1772,7 @@ $script:Assets = @{
 # HTTP server
 # ---------------------------------------------------------------------------
 $script:Token = [Guid]::NewGuid().ToString('N')
-$script:Sessions = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,SshSession]'
+$script:Sessions = [hashtable]::Synchronized(@{})
 
 function Send-Response {
     param($Context, [byte[]]$Bytes, [string]$ContentType, [int]$Status = 200)
@@ -1800,8 +1813,9 @@ try {
             }
             if ($path -eq '/api/sessions') {
                 $list = @()
-                foreach ($kv in $script:Sessions.GetEnumerator()) {
-                    $s = $kv.Value
+                foreach ($key in @($script:Sessions.Keys)) {
+                    $s = $script:Sessions[$key]
+                    if (-not $s) { continue }
                     $list += [ordered]@{
                         id = $s.Id; target = $s.Target; term = $s.TermType
                         created = $s.CreatedUtc.ToString('o')
@@ -1812,10 +1826,14 @@ try {
                 Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes($json)) 'application/json; charset=utf-8'
             }
             elseif ($path -eq '/api/close') {
-                $s = $null
-                if ($req.QueryString['session'] -and $script:Sessions.TryRemove($req.QueryString['session'], [ref]$s)) {
-                    $s.Dispose()
-                    Write-Host "Session    : closed by request ($($s.Target))"
+                $closeId = $req.QueryString['session']
+                if ($closeId) {
+                    $s = $script:Sessions[$closeId]
+                    if ($s) {
+                        $script:Sessions.Remove($closeId)
+                        $s.Dispose()
+                        Write-Host "Session    : closed by request ($($s.Target))"
+                    }
                 }
                 Send-Text $ctx 'ok'
             }
