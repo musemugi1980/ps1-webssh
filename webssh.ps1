@@ -851,6 +851,22 @@ $script:PageTemplate = @'
 <body>
 <div id="formView">
   <h1>ps1-webssh</h1>
+  <div id="errorBox">
+    <button id="errorClose" title="閉じる">×</button>
+    <div class="errTitle">接続エラー (相手側の出力)</div>
+    <pre id="errorText"></pre>
+  </div>
+  <h1 style="font-size:16px;">お気に入り</h1>
+  <div id="favList">読み込み中...</div>
+  <h1 style="font-size:16px; margin-top:20px;">履歴</h1>
+  <div id="histList">読み込み中...</div>
+  <hr>
+  <h1 style="font-size:16px;">セッション</h1>
+  <div id="sessions">読み込み中...</div>
+  <div class="field">
+    <button id="detailToggle" type="button">＋ 新規接続・設定</button>
+  </div>
+  <div id="detailForm" style="display:none;">
   <div class="field">
     <label>接続種別</label>
     <label style="display:inline-block; margin-right:14px;"><input type="radio" name="ctype" value="ssh" checked> SSH</label>
@@ -858,10 +874,6 @@ $script:PageTemplate = @'
   </div>
   <div class="field">
     <label>お気に入り</label>
-    <div class="histWrap" style="margin:0 0 8px;">
-      <div id="favSelect" class="histSelect">お気に入りから選ぶ ▾</div>
-      <div id="favPanel" class="histPanel"></div>
-    </div>
     <div style="display:flex; gap:8px;">
       <input id="favName" type="text" placeholder="名前 (空なら接続先が名前になります)" style="flex:1;">
       <button id="favAdd" type="button">今の設定を登録</button>
@@ -877,10 +889,6 @@ $script:PageTemplate = @'
   <div class="field">
     <label>接続先 (ホスト名だけ、または ユーザー名@ホスト)</label>
     <input id="target" type="text" placeholder="192.168.0.10" autocomplete="off">
-  </div>
-  <div class="histWrap">
-    <div id="histSelect" class="histSelect">履歴から選ぶ ▾</div>
-    <div id="histPanel" class="histPanel"></div>
   </div>
   <div class="field">
     <label>ポート</label>
@@ -942,14 +950,7 @@ $script:PageTemplate = @'
   <div class="field">
     <button id="connect">接続</button><span id="status"></span>
   </div>
-  <div id="errorBox">
-    <button id="errorClose" title="閉じる">×</button>
-    <div class="errTitle">接続エラー (相手側の出力)</div>
-    <pre id="errorText"></pre>
   </div>
-  <hr>
-  <h1 style="font-size:16px;">セッション</h1>
-  <div id="sessions">読み込み中...</div>
 </div>
 <div id="termView">
   <div id="term"></div>
@@ -1218,18 +1219,16 @@ window.addEventListener('resize', function () {
 document.getElementById('target').addEventListener('keydown', function (e) {
   if (e.key === 'Enter') document.getElementById('connect').click();
 });
-var histPanelOpen = false;
-function toggleHistPanel(force) {
-  histPanelOpen = (typeof force === 'boolean') ? force : !histPanelOpen;
-  document.getElementById('histPanel').style.display = histPanelOpen ? 'block' : 'none';
+function connectEntry(h) {
+  applyEntry(h);
+  document.getElementById('connect').click();
 }
-document.getElementById('histSelect').onclick = function (e) {
-  e.stopPropagation();
-  toggleHistPanel();
+document.getElementById('detailToggle').onclick = function () {
+  var d = document.getElementById('detailForm');
+  var open = d.style.display !== 'none';
+  d.style.display = open ? 'none' : 'block';
+  this.textContent = open ? '＋ 新規接続・設定' : '－ 新規接続・設定';
 };
-document.addEventListener('click', function (e) {
-  if (histPanelOpen && !document.getElementById('histPanel').contains(e.target)) toggleHistPanel(false);
-});
 
 
 function applyEntry(h) {
@@ -1254,30 +1253,16 @@ function applyEntry(h) {
   }
 }
 
-var favPanelOpen = false;
-function toggleFavPanel(force) {
-  favPanelOpen = (typeof force === 'boolean') ? force : !favPanelOpen;
-  document.getElementById('favPanel').style.display = favPanelOpen ? 'block' : 'none';
-}
-document.getElementById('favSelect').onclick = function (e) {
-  e.stopPropagation();
-  toggleFavPanel();
-};
-document.addEventListener('click', function (e) {
-  if (favPanelOpen && !document.getElementById('favPanel').contains(e.target)
-      && e.target !== document.getElementById('favSelect')) toggleFavPanel(false);
-});
-
 function loadFavorites() {
   fetch('/api/favorites?token=' + encodeURIComponent(TOKEN))
     .then(function (r) { return r.json(); })
     .then(function (list) {
-      var panel = document.getElementById('favPanel');
+      var panel = document.getElementById('favList');
       panel.innerHTML = '';
       if (!list.length) {
         var empty = document.createElement('div');
         empty.className = 'histEmpty';
-        empty.textContent = 'お気に入りなし';
+        empty.textContent = 'お気に入りなし（下の「新規接続・設定」から登録できます）';
         panel.appendChild(empty);
         return;
       }
@@ -1302,11 +1287,7 @@ function loadFavorites() {
             + '&name=' + encodeURIComponent(f.name))
             .then(function () { loadFavorites(); });
         };
-        row.onclick = function () {
-          applyEntry(f);
-          document.getElementById('favSelect').textContent = f.name + ' ▾';
-          toggleFavPanel(false);
-        };
+        row.onclick = function () { connectEntry(f); };
         row.appendChild(label);
         row.appendChild(meta);
         row.appendChild(x);
@@ -1355,7 +1336,7 @@ function loadHistory() {
   fetch('/api/history?token=' + encodeURIComponent(TOKEN))
     .then(function (r) { return r.json(); })
     .then(function (list) {
-      var panel = document.getElementById('histPanel');
+      var panel = document.getElementById('histList');
       panel.innerHTML = '';
       if (!list.length) {
         var empty = document.createElement('div');
@@ -1387,11 +1368,7 @@ function loadHistory() {
             + '&port=' + encodeURIComponent(h.port))
             .then(function () { loadHistory(); });
         };
-        row.onclick = function () {
-          applyEntry(h);
-          document.getElementById('histSelect').textContent = h.target + ' ▾';
-          toggleHistPanel(false);
-        };
+        row.onclick = function () { connectEntry(h); };
         row.appendChild(label);
         row.appendChild(meta);
         row.appendChild(x);
