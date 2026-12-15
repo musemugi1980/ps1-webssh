@@ -844,8 +844,10 @@ $script:PageTemplate = @'
     border: 1px solid #444; border-radius: 4px; cursor: pointer; }
   #termView { position: fixed; inset: 0; background: #000; display: none; }
   #term { position: absolute; inset: 0; }
-  #backBtn { position: absolute; top: 8px; right: 12px; z-index: 10; opacity: 0.55; }
-  #backBtn:hover { opacity: 1; }
+  #backBtn { position: absolute; top: 8px; right: 12px; z-index: 10;
+    opacity: 0; pointer-events: none; transition: opacity 0.15s; }
+  #backZone { position: absolute; top: 0; right: 0; width: 180px; height: 56px; z-index: 9; }
+  #backZone:hover #backBtn { opacity: 1; pointer-events: auto; }
 </style>
 </head>
 <body>
@@ -954,7 +956,7 @@ $script:PageTemplate = @'
 </div>
 <div id="termView">
   <div id="term"></div>
-  <button id="backBtn" title="切断して一覧へ戻る (セッションは残ります)">← 一覧へ</button>
+  <div id="backZone"><button id="backBtn" title="切断して一覧へ戻る (セッションは残ります)">← 一覧へ</button></div>
 </div>
 <script src="/assets/xterm.js?token=__TOKEN__"></script>
 <script src="/assets/fit.js?token=__TOKEN__"></script>
