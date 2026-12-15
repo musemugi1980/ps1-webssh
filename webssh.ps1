@@ -867,6 +867,11 @@ $script:PageTemplate = @'
       <button id="favAdd" type="button">今の設定を登録</button>
     </div>
     <div id="favStatus" style="font-size:12px; color:#999; min-height:15px;"></div>
+    <div style="display:flex; gap:8px; margin-top:4px;">
+      <input id="bookmarkUrl" type="text" readonly placeholder="ブラウザのお気に入り用URL" style="flex:1;">
+      <button id="bookmarkBtn" type="button">今の設定でURLを作成</button>
+    </div>
+    <div style="font-size:12px; color:#999;">作成したURLを開くと、設定が復元されてそのまま接続します。その状態でブラウザのお気に入りに登録（Ctrl+D）してください。</div>
   </div>
   <div id="sshFields">
   <div class="field">
@@ -1395,6 +1400,56 @@ function loadHistory() {
     })
     .catch(function () { });
 }
+
+
+document.getElementById('bookmarkBtn').onclick = function () {
+  var tt = document.getElementById('termtype').value;
+  var url = location.origin + '/?token=' + encodeURIComponent(TOKEN) + '&connect=1&term=' + encodeURIComponent(tt);
+  if (currentType() === 'serial') {
+    var com = document.getElementById('com').value.trim();
+    if (!com) { document.getElementById('favStatus').textContent = 'シリアルポートを入れてください'; return; }
+    url += '&type=serial&com=' + encodeURIComponent(com)
+      + '&baud=' + encodeURIComponent(document.getElementById('baud').value.trim() || '115200')
+      + '&databits=' + encodeURIComponent(document.getElementById('databits').value)
+      + '&parity=' + encodeURIComponent(document.getElementById('parity').value)
+      + '&stopbits=' + encodeURIComponent(document.getElementById('stopbits').value)
+      + '&flow=' + encodeURIComponent(document.getElementById('flow').value);
+  } else {
+    var target = document.getElementById('target').value.trim();
+    if (!target) { document.getElementById('favStatus').textContent = '接続先を入れてください'; return; }
+    url += '&type=ssh&target=' + encodeURIComponent(target)
+      + '&port=' + encodeURIComponent(document.getElementById('port').value.trim() || '22');
+  }
+  var box = document.getElementById('bookmarkUrl');
+  box.value = url;
+  box.select();
+  history.replaceState(null, '', url);
+  document.getElementById('favStatus').textContent = 'URLを作成しました。このページをお気に入りに登録してください（Ctrl+D）。';
+};
+
+// If the page was opened from a settings URL (e.g. a browser bookmark),
+// restore the form from the query parameters, and connect when asked.
+(function applyUrlParams() {
+  var p = new URLSearchParams(location.search);
+  var type = p.get('type');
+  if (type !== 'serial' && type !== 'ssh') return;
+  var entry = {
+    kind: type,
+    target: type === 'serial' ? (p.get('com') || '') : (p.get('target') || ''),
+    port: parseInt(p.get('port') || '22', 10),
+    baud: parseInt(p.get('baud') || '115200', 10),
+    dataBits: parseInt(p.get('databits') || '8', 10),
+    parity: p.get('parity') || 'none',
+    stopBits: p.get('stopbits') || '1',
+    flow: p.get('flow') || 'none',
+    term: p.get('term') || 'xterm-256color'
+  };
+  if (!entry.target) return;
+  applyEntry(entry);
+  if (p.get('connect') === '1') {
+    document.getElementById('connect').click();
+  }
+})();
 
 loadSessions();
 loadHistory();
