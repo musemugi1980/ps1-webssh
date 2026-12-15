@@ -501,6 +501,18 @@ $script:PageTemplate = @'
   .sess .info { flex: 1; }
   .sess .meta { color: #888; font-size: 12px; }
   .sess button { padding: 4px 10px; font-size: 12px; }
+  .histWrap { position: relative; margin: 14px 0; }
+  .histSelect { padding: 8px; font-size: 14px; background: #111; color: #eee;
+    border: 1px solid #444; border-radius: 4px; cursor: pointer; }
+  .histPanel { position: absolute; left: 0; right: 0; top: 100%; z-index: 20;
+    background: #111; border: 1px solid #444; border-radius: 4px; display: none;
+    max-height: 260px; overflow-y: auto; }
+  .histRow { display: flex; align-items: center; padding: 7px 10px; cursor: pointer; font-size: 14px; }
+  .histRow:hover { background: #222; }
+  .histRow .histLabel { flex: 1; }
+  .histRow .histMeta { color: #888; font-size: 12px; margin-right: 8px; }
+  .histRow .histX { padding: 2px 9px; font-size: 13px; }
+  .histEmpty { padding: 8px 10px; color: #888; font-size: 13px; }
   #termView { position: fixed; inset: 0; background: #000; display: none; }
   #term { position: absolute; inset: 0; }
   #backBtn { position: absolute; top: 8px; right: 12px; z-index: 10; opacity: 0.55; }
@@ -513,6 +525,10 @@ $script:PageTemplate = @'
   <div class="field">
     <label>接続先 (ホスト名だけ、または ユーザー名@ホスト)</label>
     <input id="target" type="text" placeholder="192.168.0.10" autocomplete="off">
+  </div>
+  <div class="histWrap">
+    <div id="histSelect" class="histSelect">履歴から選ぶ ▾</div>
+    <div id="histPanel" class="histPanel"></div>
   </div>
   <div class="field">
     <label>ポート</label>
@@ -564,6 +580,7 @@ function showForm() {
   document.getElementById('termView').style.display = 'none';
   document.getElementById('formView').style.display = 'block';
   loadSessions();
+  loadHistory();
 }
 
 function openWs(url) {
@@ -677,7 +694,73 @@ window.addEventListener('resize', function () {
 document.getElementById('target').addEventListener('keydown', function (e) {
   if (e.key === 'Enter') document.getElementById('connect').click();
 });
+var histPanelOpen = false;
+function toggleHistPanel(force) {
+  histPanelOpen = (typeof force === 'boolean') ? force : !histPanelOpen;
+  document.getElementById('histPanel').style.display = histPanelOpen ? 'block' : 'none';
+}
+document.getElementById('histSelect').onclick = function (e) {
+  e.stopPropagation();
+  toggleHistPanel();
+};
+document.addEventListener('click', function (e) {
+  if (histPanelOpen && !document.getElementById('histPanel').contains(e.target)) toggleHistPanel(false);
+});
+
+function loadHistory() {
+  fetch('/api/history?token=' + encodeURIComponent(TOKEN))
+    .then(function (r) { return r.json(); })
+    .then(function (list) {
+      var panel = document.getElementById('histPanel');
+      panel.innerHTML = '';
+      if (!list.length) {
+        var empty = document.createElement('div');
+        empty.className = 'histEmpty';
+        empty.textContent = '履歴なし';
+        panel.appendChild(empty);
+        return;
+      }
+      list.forEach(function (h) {
+        var row = document.createElement('div');
+        row.className = 'histRow';
+        var label = document.createElement('span');
+        label.className = 'histLabel';
+        label.textContent = h.target;
+        var meta = document.createElement('span');
+        meta.className = 'histMeta';
+        meta.textContent = ':' + h.port + ' / ' + h.term;
+        var x = document.createElement('button');
+        x.className = 'histX';
+        x.textContent = '×';
+        x.title = '履歴から削除';
+        x.onclick = function (e) {
+          e.stopPropagation();
+          fetch('/api/history/delete?token=' + encodeURIComponent(TOKEN)
+            + '&target=' + encodeURIComponent(h.target)
+            + '&port=' + encodeURIComponent(h.port))
+            .then(function () { loadHistory(); });
+        };
+        row.onclick = function () {
+          document.getElementById('target').value = h.target;
+          document.getElementById('port').value = h.port;
+          var sel = document.getElementById('termtype');
+          for (var i = 0; i < sel.options.length; i++) {
+            if (sel.options[i].value === h.term) { sel.selectedIndex = i; break; }
+          }
+          document.getElementById('histSelect').textContent = h.target + ' ▾';
+          toggleHistPanel(false);
+        };
+        row.appendChild(label);
+        row.appendChild(meta);
+        row.appendChild(x);
+        panel.appendChild(row);
+      });
+    })
+    .catch(function () { });
+}
+
 loadSessions();
+loadHistory();
 </script>
 </body>
 </html>
@@ -694,6 +777,48 @@ function Test-TargetParams {
     if (-not [int]::TryParse($PortText, [ref]$p) -or $p -lt 1 -or $p -gt 65535) { return 'invalid port' }
     $PortOut.Value = $p
     return $null
+}
+
+# ---------------------------------------------------------------------------
+# Connection history: remembered destinations, stored as JSON next to this
+# script (webssh-history.json). Recorded when a new session starts.
+# ---------------------------------------------------------------------------
+$script:HistoryFile = Join-Path $PSScriptRoot 'webssh-history.json'
+$script:History = New-Object System.Collections.ArrayList
+
+function Save-History {
+    $json = ConvertTo-Json -InputObject @($script:History) -Depth 3
+    [System.IO.File]::WriteAllText($script:HistoryFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Load-History {
+    if (-not (Test-Path $script:HistoryFile)) { return }
+    try {
+        $loaded = [System.IO.File]::ReadAllText($script:HistoryFile) | ConvertFrom-Json
+        foreach ($e in @($loaded)) {
+            if ($e.target) {
+                [void]$script:History.Add([ordered]@{
+                    target = [string]$e.target; port = [int]$e.port
+                    term = [string]$e.term; lastUsed = [string]$e.lastUsed
+                })
+            }
+        }
+    } catch { Write-Warning "History file could not be read: $($_.Exception.Message)" }
+}
+
+function Add-HistoryEntry {
+    param([string]$Target, [int]$PortNum, [string]$TermType)
+    for ($i = $script:History.Count - 1; $i -ge 0; $i--) {
+        if ($script:History[$i].target -eq $Target -and $script:History[$i].port -eq $PortNum) {
+            $script:History.RemoveAt($i)
+        }
+    }
+    $script:History.Insert(0, [ordered]@{
+        target = $Target; port = $PortNum; term = $TermType
+        lastUsed = [DateTime]::UtcNow.ToString('o')
+    })
+    while ($script:History.Count -gt 20) { $script:History.RemoveAt($script:History.Count - 1) }
+    Save-History
 }
 
 # ---------------------------------------------------------------------------
@@ -767,6 +892,7 @@ function Invoke-SshSession {
         return
     }
     $script:Sessions[$s.Id] = $s
+    Add-HistoryEntry -Target $target -PortNum $portNum -TermType $term
     Write-Host "Session    : new $target`:$portNum term=$term (${cols}x${rows}) id=$($s.Id)"
     Send-WsText "SESSION $($s.Id)" $false
     $s.Attach($ws)
@@ -1808,6 +1934,7 @@ $script:Assets = @{
 # ---------------------------------------------------------------------------
 $script:Token = [Guid]::NewGuid().ToString('N')
 $script:Sessions = [hashtable]::Synchronized(@{})
+Load-History
 
 function Send-Response {
     param($Context, [byte[]]$Bytes, [string]$ContentType, [int]$Status = 200)
@@ -1872,6 +1999,21 @@ try {
                 }
                 $json = ConvertTo-Json -InputObject @($list) -Compress
                 Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes($json)) 'application/json; charset=utf-8'
+            }
+            elseif ($path -eq '/api/history') {
+                Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($script:History) -Compress))) 'application/json; charset=utf-8'
+            }
+            elseif ($path -eq '/api/history/delete') {
+                $hTarget = $req.QueryString['target']
+                $hPort = 0
+                [void][int]::TryParse($req.QueryString['port'], [ref]$hPort)
+                for ($i = $script:History.Count - 1; $i -ge 0; $i--) {
+                    if ($script:History[$i].target -eq $hTarget -and $script:History[$i].port -eq $hPort) {
+                        $script:History.RemoveAt($i)
+                    }
+                }
+                Save-History
+                Send-Text $ctx 'ok'
             }
             elseif ($path -eq '/api/close') {
                 $closeId = $req.QueryString['session']
