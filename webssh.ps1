@@ -512,6 +512,249 @@ public class SshSession : IDisposable
         }
     }
 }
+public class LocalSession : IDisposable
+{
+    public string Id { get; private set; }
+    public string Target { get; private set; }
+    public string TermType { get; private set; }
+    public DateTime CreatedUtc { get; private set; }
+    public volatile bool Exited;
+
+    private readonly object _sync = new object();
+    private readonly System.Collections.Generic.List<byte[]> _chunks = new System.Collections.Generic.List<byte[]>();
+    private int _bufBytes;
+    private const int MaxBufBytes = 512 * 1024;
+    private System.Net.WebSockets.WebSocket _ws;
+    private ConPtySession _pty;
+    private System.Diagnostics.Process _proc;
+    private Stream _input;
+    private volatile bool _disposed;
+
+    public LocalSession(string target, string term)
+    {
+        Id = Guid.NewGuid().ToString("N");
+        Target = target;
+        TermType = term;
+        CreatedUtc = DateTime.UtcNow;
+    }
+
+    public int ExitCodeValue
+    {
+        get
+        {
+            try
+            {
+                if (_pty != null) return _pty.ExitCode;
+                if (_proc != null && _proc.HasExited) return _proc.ExitCode;
+            }
+            catch { }
+            return -1;
+        }
+    }
+
+    public bool Attached
+    {
+        get { lock (_sync) { return _ws != null && _ws.State == System.Net.WebSockets.WebSocketState.Open; } }
+    }
+
+    public void Start(string exePath, string args, short cols, short rows, bool preferConPty)
+    {
+        Exception ptyError = null;
+        if (preferConPty)
+        {
+            try
+            {
+                _pty = new ConPtySession();
+                _pty.Start(exePath, "\"" + exePath + "\" " + args, cols, rows, TermType);
+                _input = _pty.Input;
+                StartPump(_pty.Output);
+                StartExitWatch(delegate { return _pty.HasExited; });
+                return;
+            }
+            catch (Exception ex) { ptyError = ex; _pty = null; }
+        }
+        var psi = new System.Diagnostics.ProcessStartInfo();
+        psi.FileName = exePath;
+        psi.Arguments = args;
+        psi.UseShellExecute = false;
+        psi.RedirectStandardInput = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.CreateNoWindow = true;
+        try { psi.EnvironmentVariables["TERM"] = TermType; } catch { }
+        _proc = new System.Diagnostics.Process();
+        _proc.StartInfo = psi;
+        _proc.Start();
+        _input = _proc.StandardInput.BaseStream;
+        StartPump(_proc.StandardOutput.BaseStream);
+        StartPump(_proc.StandardError.BaseStream);
+        StartExitWatch(delegate { return _proc.HasExited; });
+        if (ptyError != null) AppendText("[webssh] ConPTY failed (" + ptyError.Message + "), using pipe mode.\r\n");
+    }
+
+    private void StartPump(Stream s)
+    {
+        var t = new System.Threading.Thread(delegate()
+        {
+            byte[] buf = new byte[4096];
+            try
+            {
+                int n;
+                while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                {
+                    byte[] chunk = new byte[n];
+                    Array.Copy(buf, chunk, n);
+                    AppendAndSend(chunk);
+                }
+            }
+            catch { }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    private void StartExitWatch(Func<bool> hasExited)
+    {
+        var t = new System.Threading.Thread(delegate()
+        {
+            try
+            {
+                while (!_disposed && !hasExited()) System.Threading.Thread.Sleep(300);
+                System.Threading.Thread.Sleep(400); // let the pumps drain
+            }
+            catch { }
+            if (_disposed) return;
+            Exited = true;
+            AppendText("\r\n[webssh] session exited.\r\n");
+            System.Net.WebSockets.WebSocket ws;
+            lock (_sync) { ws = _ws; _ws = null; }
+            if (ws != null && ws.State == System.Net.WebSockets.WebSocketState.Open)
+            {
+                // Tell the page the exit code before closing, so it can show
+                // ssh's own error output when the connection failed.
+                try
+                {
+                    byte[] note = System.Text.Encoding.UTF8.GetBytes("EXITED " + ExitCodeValue);
+                    ws.SendAsync(new ArraySegment<byte>(note), System.Net.WebSockets.WebSocketMessageType.Text, true, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                }
+                catch { }
+            }
+            if (ws != null)
+            {
+                try { ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "session exited", System.Threading.CancellationToken.None).GetAwaiter().GetResult(); } catch { }
+                try { ws.Dispose(); } catch { }
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    private void AppendText(string text)
+    {
+        AppendAndSend(System.Text.Encoding.UTF8.GetBytes(text));
+    }
+
+    private void AppendAndSend(byte[] chunk)
+    {
+        lock (_sync)
+        {
+            _chunks.Add(chunk);
+            _bufBytes += chunk.Length;
+            while (_bufBytes > MaxBufBytes && _chunks.Count > 1)
+            {
+                _bufBytes -= _chunks[0].Length;
+                _chunks.RemoveAt(0);
+            }
+            if (_ws != null && _ws.State == System.Net.WebSockets.WebSocketState.Open)
+            {
+                try
+                {
+                    _ws.SendAsync(new ArraySegment<byte>(chunk), System.Net.WebSockets.WebSocketMessageType.Binary, true, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                }
+                catch { _ws = null; }
+            }
+        }
+    }
+
+    public void Attach(System.Net.WebSockets.WebSocket ws)
+    {
+        lock (_sync)
+        {
+            if (_ws != null && _ws.State == System.Net.WebSockets.WebSocketState.Open)
+            {
+                try { _ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "replaced", System.Threading.CancellationToken.None).GetAwaiter().GetResult(); } catch { }
+            }
+            _ws = ws;
+            // Replay the scrollback so a reopened page picks up where it left off.
+            foreach (byte[] chunk in _chunks)
+            {
+                try { ws.SendAsync(new ArraySegment<byte>(chunk), System.Net.WebSockets.WebSocketMessageType.Binary, true, System.Threading.CancellationToken.None).GetAwaiter().GetResult(); }
+                catch { _ws = null; break; }
+            }
+        }
+        var captured = ws;
+        var t = new System.Threading.Thread(delegate() { ReceiveLoop(captured); });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    private void ReceiveLoop(System.Net.WebSockets.WebSocket ws)
+    {
+        byte[] buf = new byte[4096];
+        var seg = new ArraySegment<byte>(buf);
+        try
+        {
+            while (!_disposed && ws.State == System.Net.WebSockets.WebSocketState.Open)
+            {
+                var ms = new MemoryStream();
+                System.Net.WebSockets.WebSocketReceiveResult result;
+                do
+                {
+                    result = ws.ReceiveAsync(seg, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                    if (result.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) throw new InvalidOperationException("client closed");
+                    ms.Write(buf, 0, result.Count);
+                } while (!result.EndOfMessage);
+                byte[] data = ms.ToArray();
+                ms.Dispose();
+                if (data.Length == 0) continue;
+                if (data[0] == 1)
+                {
+                    // Control frame: 0x01 + JSON {"cols":n,"rows":n}
+                    string json = System.Text.Encoding.UTF8.GetString(data, 1, data.Length - 1);
+                    var m = System.Text.RegularExpressions.Regex.Match(json, "\"cols\"\\s*:\\s*(\\d+).*\"rows\"\\s*:\\s*(\\d+)");
+                    if (m.Success && _pty != null)
+                    {
+                        short c = (short)int.Parse(m.Groups[1].Value);
+                        short r = (short)int.Parse(m.Groups[2].Value);
+                        _pty.Resize(c, r);
+                    }
+                }
+                else if (_input != null)
+                {
+                    try { _input.Write(data, 0, data.Length); _input.Flush(); } catch { }
+                }
+            }
+        }
+        catch { }
+        lock (_sync) { if (_ws == ws) _ws = null; }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        System.Net.WebSockets.WebSocket ws;
+        lock (_sync) { ws = _ws; _ws = null; }
+        if (ws != null) { try { ws.Dispose(); } catch { } }
+        if (_pty != null) { try { _pty.Dispose(); } catch { } _pty = null; }
+        if (_proc != null)
+        {
+            try { if (!_proc.HasExited) _proc.Kill(); } catch { }
+            try { _proc.Dispose(); } catch { }
+            _proc = null;
+        }
+    }
+}
 '@
     try {
         Add-CSharp -Code $conPtyCode
@@ -873,6 +1116,7 @@ $script:PageTemplate = @'
     <label>接続種別</label>
     <label style="display:inline-block; margin-right:14px;"><input type="radio" name="ctype" value="ssh" checked> SSH</label>
     <label style="display:inline-block;"><input type="radio" name="ctype" value="serial"> シリアル</label>
+    <label style="display:inline-block; margin-left:14px;"><input type="radio" name="ctype" value="local"> ローカル</label>
   </div>
   <div class="field">
     <label>お気に入り</label>
@@ -936,6 +1180,12 @@ $script:PageTemplate = @'
       <option value="none" selected>なし</option><option value="rts">RTS/CTS</option>
       <option value="xonxoff">XON/XOFF</option><option value="both">両方</option>
     </select>
+  </div>
+  </div>
+  <div id="localFields" style="display:none;">
+  <div class="field">
+    <label>シェル</label>
+    <select id="shellSel"></select>
   </div>
   </div>
   <div class="field">
@@ -1050,7 +1300,29 @@ function currentType() {
 function setType(t) {
   document.getElementById('sshFields').style.display = (t === 'ssh') ? 'block' : 'none';
   document.getElementById('serialFields').style.display = (t === 'serial') ? 'block' : 'none';
+  document.getElementById('localFields').style.display = (t === 'local') ? 'block' : 'none';
   if (t === 'serial') loadSerialPorts();
+  if (t === 'local') loadShells();
+}
+var shellsLoaded = false;
+var pendingShell = '';
+function loadShells() {
+  if (shellsLoaded) return;
+  fetch('/api/shells?token=' + encodeURIComponent(TOKEN))
+    .then(function (r) { return r.json(); })
+    .then(function (list) {
+      var sel = document.getElementById('shellSel');
+      sel.innerHTML = '';
+      (list || []).forEach(function (sh) {
+        var o = document.createElement('option');
+        o.value = sh.id;
+        o.textContent = sh.label;
+        sel.appendChild(o);
+      });
+      shellsLoaded = true;
+      if (pendingShell) { sel.value = pendingShell; pendingShell = ''; }
+    })
+    .catch(function () { });
 }
 var typeRadios = document.querySelectorAll('input[name="ctype"]');
 for (var ti = 0; ti < typeRadios.length; ti++) {
@@ -1123,7 +1395,14 @@ function loadSerialPorts() {
 document.getElementById('connect').onclick = function () {
   var tt = document.getElementById('termtype').value;
   var url;
-  if (currentType() === 'serial') {
+  if (currentType() === 'local') {
+    var shellId = document.getElementById('shellSel').value;
+    if (!shellId) { setStatus('シェルがありません'); return; }
+    url = 'ws://' + location.host + '/ws?token=' + encodeURIComponent(TOKEN)
+      + '&type=local'
+      + '&shell=' + encodeURIComponent(shellId)
+      + '&term=' + encodeURIComponent(tt);
+  } else if (currentType() === 'serial') {
     var com = document.getElementById('com').value.trim();
     if (!com) { setStatus('シリアルポートを入れてください'); return; }
     var baud = document.getElementById('baud').value.trim() || '115200';
@@ -1237,7 +1516,11 @@ function applyEntry(h) {
   var kind = h.kind || 'ssh';
   var radio = document.querySelector('input[name="ctype"][value="' + kind + '"]');
   if (radio) { radio.checked = true; setType(kind); }
-  if (kind === 'serial') {
+  if (kind === 'local') {
+    pendingShell = h.target;
+    loadShells();
+    document.getElementById('shellSel').value = h.target;
+  } else if (kind === 'serial') {
     document.getElementById('com').value = h.target;
     document.getElementById('baud').value = h.baud || 115200;
     document.getElementById('databits').value = String(h.dataBits || 8);
@@ -1278,7 +1561,9 @@ function loadFavorites() {
         meta.className = 'histMeta';
         meta.textContent = (f.kind === 'serial')
           ? 'シリアル ' + f.target + ' @' + f.baud
-          : f.target + ':' + f.port;
+          : (f.kind === 'local')
+            ? 'ローカル ' + (f.label || f.target)
+            : f.target + ':' + f.port;
         var x = document.createElement('button');
         x.className = 'histX';
         x.textContent = '×';
@@ -1303,7 +1588,13 @@ document.getElementById('favAdd').onclick = function () {
   var tt = document.getElementById('termtype').value;
   var name = document.getElementById('favName').value.trim();
   var url = '/api/favorites/add?token=' + encodeURIComponent(TOKEN) + '&term=' + encodeURIComponent(tt);
-  if (currentType() === 'serial') {
+  if (currentType() === 'local') {
+    var shellSel = document.getElementById('shellSel');
+    if (!shellSel.value) { document.getElementById('favStatus').textContent = 'シェルがありません'; return; }
+    if (!name) name = shellSel.options[shellSel.selectedIndex].textContent;
+    url += '&kind=local&name=' + encodeURIComponent(name)
+      + '&shell=' + encodeURIComponent(shellSel.value);
+  } else if (currentType() === 'serial') {
     var com = document.getElementById('com').value.trim();
     if (!com) { document.getElementById('favStatus').textContent = 'シリアルポートを入れてください'; return; }
     if (!name) name = com;
@@ -1352,12 +1643,14 @@ function loadHistory() {
         row.className = 'histRow';
         var label = document.createElement('span');
         label.className = 'histLabel';
-        label.textContent = h.target;
+        label.textContent = (h.kind === 'local') ? (h.label || h.target) : h.target;
         var meta = document.createElement('span');
         meta.className = 'histMeta';
         meta.textContent = (h.kind === 'serial')
           ? ' シリアル ' + h.baud + 'bps / ' + h.term
-          : ':' + h.port + ' / ' + h.term;
+          : (h.kind === 'local')
+            ? ' ローカル / ' + h.term
+            : ':' + h.port + ' / ' + h.term;
         var x = document.createElement('button');
         x.className = 'histX';
         x.textContent = '×';
@@ -1384,7 +1677,11 @@ function loadHistory() {
 document.getElementById('bookmarkBtn').onclick = function () {
   var tt = document.getElementById('termtype').value;
   var url = location.origin + '/?token=' + encodeURIComponent(TOKEN) + '&connect=1&term=' + encodeURIComponent(tt);
-  if (currentType() === 'serial') {
+  if (currentType() === 'local') {
+    var shellSel2 = document.getElementById('shellSel');
+    if (!shellSel2.value) { document.getElementById('favStatus').textContent = 'シェルがありません'; return; }
+    url += '&type=local&shell=' + encodeURIComponent(shellSel2.value);
+  } else if (currentType() === 'serial') {
     var com = document.getElementById('com').value.trim();
     if (!com) { document.getElementById('favStatus').textContent = 'シリアルポートを入れてください'; return; }
     url += '&type=serial&com=' + encodeURIComponent(com)
@@ -1411,10 +1708,10 @@ document.getElementById('bookmarkBtn').onclick = function () {
 (function applyUrlParams() {
   var p = new URLSearchParams(location.search);
   var type = p.get('type');
-  if (type !== 'serial' && type !== 'ssh') return;
+  if (type !== 'serial' && type !== 'ssh' && type !== 'local') return;
   var entry = {
     kind: type,
-    target: type === 'serial' ? (p.get('com') || '') : (p.get('target') || ''),
+    target: type === 'serial' ? (p.get('com') || '') : (type === 'local' ? (p.get('shell') || '') : (p.get('target') || '')),
     port: parseInt(p.get('port') || '22', 10),
     baud: parseInt(p.get('baud') || '115200', 10),
     dataBits: parseInt(p.get('databits') || '8', 10),
@@ -1468,7 +1765,13 @@ function Load-History {
     try {
         $loaded = [System.IO.File]::ReadAllText($script:HistoryFile) | ConvertFrom-Json
         foreach ($e in @($loaded)) {
-            if ($e.target -and $e.kind -eq 'serial') {
+            if ($e.target -and $e.kind -eq 'local') {
+                [void]$script:History.Add([ordered]@{
+                    kind = 'local'; target = [string]$e.target; port = 0
+                    label = [string]$e.label
+                    term = [string]$e.term; lastUsed = [string]$e.lastUsed
+                })
+            } elseif ($e.target -and $e.kind -eq 'serial') {
                 [void]$script:History.Add([ordered]@{
                     kind = 'serial'; target = [string]$e.target; port = [int]$e.port
                     baud = [int]$e.baud; dataBits = [int]$e.dataBits
@@ -1521,7 +1824,13 @@ function Load-Favorites {
         $loaded = [System.IO.File]::ReadAllText($script:FavoritesFile) | ConvertFrom-Json
         foreach ($e in @($loaded)) {
             if (-not $e.name) { continue }
-            if ($e.kind -eq 'serial') {
+            if ($e.kind -eq 'local') {
+                [void]$script:Favorites.Add([ordered]@{
+                    name = [string]$e.name; kind = 'local'
+                    target = [string]$e.target; port = 0
+                    label = [string]$e.label; term = [string]$e.term
+                })
+            } elseif ($e.kind -eq 'serial') {
                 [void]$script:Favorites.Add([ordered]@{
                     name = [string]$e.name; kind = 'serial'
                     target = [string]$e.target; port = [int]$e.port
@@ -1685,6 +1994,114 @@ function Get-SerialPortList {
     $script:SerialListCache = $list
     $script:SerialListCacheAt = [DateTime]::UtcNow
     return $list
+}
+
+
+# ---------------------------------------------------------------------------
+# Local shells: what this machine can offer as a local terminal.
+# ---------------------------------------------------------------------------
+function Get-AvailableShells {
+    $shells = @()
+    if ($onWindows) {
+        $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if (Test-Path $ps51) { $shells += @{ id = 'powershell'; label = 'Windows PowerShell'; exe = $ps51; args = '-NoLogo' } }
+        $pwshCmd = Get-Command 'pwsh.exe' -ErrorAction SilentlyContinue
+        if ($pwshCmd) { $shells += @{ id = 'pwsh'; label = 'PowerShell 7'; exe = $pwshCmd.Source; args = '-NoLogo' } }
+        $cmdExe = $env:ComSpec
+        if (-not $cmdExe) { $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe' }
+        if (Test-Path $cmdExe) { $shells += @{ id = 'cmd'; label = 'コマンド プロンプト (cmd)'; exe = $cmdExe; args = '' } }
+        $bashCandidates = @(
+            (Join-Path $env:ProgramFiles 'Git\bin\bash.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Git\bin\bash.exe')
+        )
+        $gitCmd = Get-Command 'git.exe' -ErrorAction SilentlyContinue
+        if ($gitCmd) {
+            $gitRoot = Split-Path (Split-Path $gitCmd.Source -Parent) -Parent
+            $bashCandidates += (Join-Path $gitRoot 'bin\bash.exe')
+        }
+        foreach ($cand in $bashCandidates) {
+            if ($cand -and (Test-Path $cand)) {
+                $shells += @{ id = 'gitbash'; label = 'Git Bash'; exe = $cand; args = '--login -i' }
+                break
+            }
+        }
+        $wslCmd = Get-Command 'wsl.exe' -ErrorAction SilentlyContinue
+        if ($wslCmd) { $shells += @{ id = 'wsl'; label = 'WSL'; exe = $wslCmd.Source; args = '' } }
+    } else {
+        if (Test-Path '/bin/bash') { $shells += @{ id = 'bash'; label = 'bash'; exe = '/bin/bash'; args = '-i' } }
+        if (Test-Path '/bin/sh') { $shells += @{ id = 'sh'; label = 'sh'; exe = '/bin/sh'; args = '-i' } }
+    }
+    return $shells
+}
+
+function Add-LocalHistoryEntry {
+    param([string]$ShellKey, [string]$Label, [string]$TermType)
+    for ($i = $script:History.Count - 1; $i -ge 0; $i--) {
+        $h = $script:History[$i]
+        if ($h.kind -eq 'local' -and $h.target -eq $ShellKey) { $script:History.RemoveAt($i) }
+    }
+    $script:History.Insert(0, [ordered]@{
+        kind = 'local'; target = $ShellKey; port = 0; label = $Label
+        term = $TermType; lastUsed = [DateTime]::UtcNow.ToString('o')
+    })
+    while ($script:History.Count -gt 20) { $script:History.RemoveAt($script:History.Count - 1) }
+    Save-History
+}
+
+# ---------------------------------------------------------------------------
+# Browser WebSocket <-> local shell session. Same registry as the others.
+# ---------------------------------------------------------------------------
+function Invoke-LocalSession {
+    param($WebSocket, $Request)
+
+    $ws = $WebSocket
+    $q = $Request.QueryString
+    $ct = [System.Threading.CancellationToken]::None
+
+    function Send-WsText([string]$Text, [bool]$Close) {
+        try {
+            $b = [System.Text.Encoding]::UTF8.GetBytes($Text)
+            $ws.SendAsync([System.ArraySegment[byte]]::new($b), [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $ct).GetAwaiter().GetResult() | Out-Null
+            if ($Close) { $ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'done', $ct).GetAwaiter().GetResult() | Out-Null }
+        } catch { }
+    }
+
+    $sessionId = $q['session']
+    if ($sessionId) {
+        $s = $script:Sessions[$sessionId]
+        if ($s) {
+            Write-Host "Session    : resume $($s.Target) ($sessionId)"
+            Send-WsText "SESSION $sessionId" $false
+            $s.Attach($ws)
+        } else {
+            Send-WsText 'Error: session not found (server restarted?)' $true
+        }
+        return
+    }
+
+    $shellKey = $q['shell']
+    $shell = @(Get-AvailableShells) | Where-Object { $_.id -eq $shellKey } | Select-Object -First 1
+    if (-not $shell) { Send-WsText 'Error: shell not available' $true; return }
+    $term = $q['term']
+    if ($term -notmatch '^[A-Za-z0-9][A-Za-z0-9\-]*$') { $term = 'xterm-256color' }
+    $cols = 120; $rows = 32
+    if ($q['cols'] -match '^\d+$') { $cols = [Math]::Max(20, [Math]::Min(500, [int]$q['cols'])) }
+    if ($q['rows'] -match '^\d+$') { $rows = [Math]::Max(5,  [Math]::Min(200, [int]$q['rows'])) }
+
+    $desc = "local $($shell.label)"
+    $s = New-Object LocalSession($desc, $term)
+    try {
+        $s.Start($shell.exe, $shell.args, [int16]$cols, [int16]$rows, $script:ConPtyAvailable)
+    } catch {
+        Send-WsText "Error: failed to start shell ($($_.Exception.Message))" $true
+        $s.Dispose()
+        return
+    }
+    $script:Sessions[$s.Id] = $s
+    Add-LocalHistoryEntry -ShellKey $shell.id -Label $shell.label -TermType $term
+    Write-Host "Session    : new $desc term=$term (${cols}x${rows}) id=$($s.Id)"
+    Send-WsText "SESSION $($s.Id)" $false
+    $s.Attach($ws)
 }
 
 # ---------------------------------------------------------------------------
@@ -2872,6 +3289,11 @@ try {
                 $json = ConvertTo-Json -InputObject @($list) -Compress
                 Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes($json)) 'application/json; charset=utf-8'
             }
+            elseif ($path -eq '/api/shells') {
+                $list = @(Get-AvailableShells | ForEach-Object { [ordered]@{ id = $_.id; label = $_.label } })
+                $json = ConvertTo-Json -InputObject @($list) -Compress
+                Send-Response $ctx ([System.Text.Encoding]::UTF8.GetBytes($json)) 'application/json; charset=utf-8'
+            }
             elseif ($path -eq '/api/serialports') {
                 $list = @()
                 if ($script:SerialAvailable) {
@@ -2888,6 +3310,17 @@ try {
                 $fvKind = $req.QueryString['kind']
                 if ([string]::IsNullOrWhiteSpace($fvName) -or $fvName.Length -gt 100) {
                     Send-Text $ctx 'invalid name' 400
+                } elseif ($fvKind -eq 'local') {
+                    $fvShell = @(Get-AvailableShells) | Where-Object { $_.id -eq $req.QueryString['shell'] } | Select-Object -First 1
+                    if (-not $fvShell) {
+                        Send-Text $ctx 'invalid shell' 400
+                    } else {
+                        Add-Favorite -Entry ([ordered]@{
+                            name = $fvName; kind = 'local'; target = $fvShell.id; port = 0
+                            label = $fvShell.label; term = $req.QueryString['term']
+                        })
+                        Send-Text $ctx 'ok'
+                    }
                 } elseif ($fvKind -eq 'serial') {
                     $fvCom = $req.QueryString['com']
                     $fvBaud = 0
@@ -2972,6 +3405,8 @@ try {
                 $ws = [WsAccept]::Accept($ctx)
                 if ($req.QueryString['type'] -eq 'serial') {
                     Invoke-SerialSession -WebSocket $ws -Request $req
+                } elseif ($req.QueryString['type'] -eq 'local') {
+                    Invoke-LocalSession -WebSocket $ws -Request $req
                 } else {
                     Invoke-SshSession -WebSocket $ws -Request $req
                 }
