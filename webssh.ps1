@@ -494,6 +494,10 @@ public class SshSession : IDisposable
         }
         catch { }
         lock (_sync) { if (_ws == ws) _ws = null; }
+        // Complete the close handshake: without this the browser stays in
+        // CLOSING forever and its onclose (back-to-list) never fires.
+        try { if (ws.State == System.Net.WebSockets.WebSocketState.CloseReceived) ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "detach", System.Threading.CancellationToken.None).GetAwaiter().GetResult(); } catch { }
+        try { ws.Dispose(); } catch { }
     }
 
     public void Dispose()
@@ -737,6 +741,10 @@ public class LocalSession : IDisposable
         }
         catch { }
         lock (_sync) { if (_ws == ws) _ws = null; }
+        // Complete the close handshake: without this the browser stays in
+        // CLOSING forever and its onclose (back-to-list) never fires.
+        try { if (ws.State == System.Net.WebSockets.WebSocketState.CloseReceived) ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "detach", System.Threading.CancellationToken.None).GetAwaiter().GetResult(); } catch { }
+        try { ws.Dispose(); } catch { }
     }
 
     public void Dispose()
@@ -994,6 +1002,10 @@ public class SerialSession : IDisposable
         }
         catch { }
         lock (_sync) { if (_ws == ws) _ws = null; }
+        // Complete the close handshake: without this the browser stays in
+        // CLOSING forever and its onclose (back-to-list) never fires.
+        try { if (ws.State == System.Net.WebSockets.WebSocketState.CloseReceived) ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "detach", System.Threading.CancellationToken.None).GetAwaiter().GetResult(); } catch { }
+        try { ws.Dispose(); } catch { }
     }
 
     public void SendInput(byte[] data)
@@ -1486,7 +1498,14 @@ function loadSessions() {
 
 document.getElementById('backBtn').onclick = function () {
   manualDetach = true;
-  if (ws) { ws.close(); } else { showForm(); }
+  if (ws) {
+    var w = ws;
+    ws = null;
+    w.onclose = null;
+    w.onmessage = null;
+    try { w.close(); } catch (e) { }
+  }
+  showForm();
 };
 term.onData(function (data) { if (ws && ws.readyState === 1) ws.send(data); });
 term.onResize(function (size) {
